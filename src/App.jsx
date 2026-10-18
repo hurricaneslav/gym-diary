@@ -16,12 +16,11 @@ const today = () => { const d = new Date(); return new Date(d.getTime() - d.getT
 // ── Настройки приложения (хранятся на этом устройстве, применяются сразу) ──────
 // <settings-core>
 const SETTINGS_KEY = "gym_settings_v1";
-const SETTINGS_DEFAULTS = { swipeTabs: true, swipeBack: true, animation: true, dateFormat: "dmy", gapHours: 2, restGoal: 0, restHaptic: true, suggest: false, suggestRepeats: "auto", kbdMode: "new", kbdDebug: false };
+const SETTINGS_DEFAULTS = { swipeTabs: true, swipeBack: true, animation: true, dateFormat: "dmy", gapHours: 2, restGoal: 0, restHaptic: true, suggest: false, suggestRepeats: "auto" };
 const SETTINGS_ALLOWED = {
   swipeTabs: [true, false], swipeBack: [true, false], animation: [true, false], restHaptic: [true, false],
   dateFormat: ["dmy", "mdy", "ymd"], gapHours: [1, 2, 3, 4], restGoal: [0, 60, 90, 120, 180],
   suggest: [true, false], suggestRepeats: ["auto", 0, 1],
-  kbdMode: ["new", "classic"], kbdDebug: [true, false],
 };
 const loadSettings = () => {
   let raw = {};
@@ -865,9 +864,6 @@ html.no-anim .flex-fig .ff-shine{opacity:0}
 .sug-tap{font-size:10.5px;color:#5A5A5A;text-decoration:underline;white-space:nowrap}
 .sug-note{margin-top:2px;font-size:10.5px;color:#7F7F5F}
 .sug-hint.sug-off{cursor:default}
-html.kbd-new .overlay{padding-bottom:var(--kb-pad,0px)}
-html.kbd-new .sheet{max-height:min(var(--sheet-cap,92dvh),calc(100% - 8px));scroll-padding:60px 0 28px}
-.set-log{width:100%;height:120px;margin-top:8px;background:#111;color:#8A8A8A;border:1px solid #2A2A2A;font-size:10px;font-family:monospace}
 .set-inp.ghost::placeholder{color:rgba(255,255,255,.24);font-style:italic;font-size:13px}
 .prog-hint{margin:0 14px 10px;padding:10px 12px;font-size:12px;color:#CCC;border:1px solid #333;background:#141414;cursor:pointer;line-height:1.5}
 .prog-hint b{color:#FFF}
@@ -1237,149 +1233,14 @@ function profileDraftLabels(pid) {
 function clearProfileDrafts(pid) { DRAFT_TYPES.forEach(t => clearDraftFromStorage(t, pid)); }
 const activeProfileIdOf = (plist) => { const a = (plist || []).find(x => x.is_active) || (plist || [])[0]; return a ? a.id : null; };
 
-// ── Клавиатура: плавные шторки без скачков ───────────────────────────────────
-// Что показал лог с iPhone (Telegram): окно приложения (innerHeight) сжимается под клавиатуру с задержкой ~0.4 c
-// после того, как Telegram уже сообщил новую высоту (WebApp.viewportHeight); при закрытии окно разжимается сразу,
-// а visualViewport отстаёт ещё на ~0.4 c; в момент сжатия iOS на 2–3 кадра дёргает прокрутку (до 300+ px).
-// Поэтому шторкой управляем сами и плавно:
-//  1) один параметр --kb-pad (отступ шторки от низа) едет к «высота окна − высота Telegram» за ~250 мс —
-//     синхронно с самой клавиатурой, ещё до сжатия окна;
-//  2) когда окно сжимается/разжимается, отступ сдвигается на ту же величину → шторка не смещается ни на пиксель;
-//  3) нужное поле подкручивается в видимую зону заранее (iOS видит его на месте и не дёргает страницу);
-//  4) потолок высоты шторки не зависит от текущего размера окна (--sheet-cap), поэтому она не «схлопывается» скачком.
-// Режим «прежний» (настройки → Клавиатура) оставляет старое поведение.
-const kbdIsNew = () => settingsState.kbdMode !== "classic";
-const kbd = { pad: 0, target: 0, tw: null, lastH: 0, lastT: 0, raf: 0, until: 0, fullH: 0, lastOut: -1e9, pending: null, applied: "", appliedCap: "" };
-// Высота «видимой части» над клавиатурой: Telegram сообщает её раньше всех; запасной вариант — visualViewport
-const kbdVisibleH = () => {
-  const tg = window.Telegram?.WebApp;
-  if (tg && tg.viewportHeight > 100) return tg.viewportHeight;
-  const vv = window.visualViewport;
-  return vv ? vv.height : window.innerHeight;
-};
-const kbdKick = (ms = 1600) => {
-  kbd.until = Math.max(kbd.until, performance.now() + ms);
-  if (!kbd.raf) kbd.raf = requestAnimationFrame(kbdStep);
-};
-function kbdStep(ts) {
-  kbd.raf = 0;
-  const root = document.documentElement, H = window.innerHeight, now = performance.now();
-  const dt = Math.min(64, Math.max(8, ts - (kbd.lastT || ts - 16))); kbd.lastT = ts;
-  if (!kbd.lastH) kbd.lastH = H;
-  if (H !== kbd.lastH) { kbd.pad = Math.max(0, kbd.pad + (H - kbd.lastH)); kbd.lastH = H; kbd.tw = null; }   // непрерывность при смене размера окна
-  const active = isTextField(document.activeElement) || now - kbd.lastOut < 900;               // клавиатура есть или только что закрывается
-  let target = active ? Math.round(H - kbdVisibleH()) : 0;
-  if (target < 60) target = 0;                                                                  // меньше — не клавиатура (панели браузера)
-  kbd.target = target;
-  // Плавное движение за ~260 мс по кривой «медленно–быстро–медленно» (как у самой клавиатуры)
-  if (!kbd.tw || kbd.tw.to !== target) {
-    if (Math.abs(target - kbd.pad) < 0.5) { kbd.pad = target; kbd.tw = null; }
-    else kbd.tw = { from: kbd.pad, to: target, t0: now, dur: 260 };
-  }
-  if (kbd.tw) {
-    const x = Math.min(1, (now - kbd.tw.t0) / kbd.tw.dur);
-    kbd.pad = kbd.tw.from + (kbd.tw.to - kbd.tw.from) * (0.5 - 0.5 * Math.cos(Math.PI * x));
-    if (x >= 1) { kbd.pad = kbd.tw.to; kbd.tw = null; }
-  }
-  // Полная высота окна — только когда клавиатуры реально нет (иначе после сжатия окна потолок шторки скачком упал бы)
-  if (!active) kbd.fullH = H; else if (!kbd.fullH) kbd.fullH = Math.max(H, kbdVisibleH());
-  const padStr = (Math.round(kbd.pad * 10) / 10) + "px", capStr = Math.round(kbd.fullH * 0.92) + "px";
-  if (padStr !== kbd.applied) { root.style.setProperty("--kb-pad", padStr); kbd.applied = padStr; }
-  if (capStr !== kbd.appliedCap) { root.style.setProperty("--sheet-cap", capStr); kbd.appliedCap = capStr; }
-  // Подкрутка поля в видимую зону (одним плавным движением, пока клавиатура ещё едет)
-  const p = kbd.pending;
-  if (p) {
-    if (!p.el.isConnected || now - p.t0 > 2000) kbd.pending = null;
-    else {
-      const sr = p.sheet.getBoundingClientRect(), er = p.el.getBoundingClientRect();
-      const bottomLimit = H - target - 14, topLimit = sr.top + 56;
-      let need = 0;
-      if (er.bottom > bottomLimit) need = er.bottom - bottomLimit; else if (er.top < topLimit) need = er.top - topLimit;
-      if (Math.abs(need) > 1) {
-        let d = need * (1 - Math.exp(-dt / 90));
-        if (Math.abs(d) < 1) d = Math.sign(need) * Math.min(1, Math.abs(need));
-        p.sheet.scrollTop += d;
-      } else if (now - p.t0 > 700 && kbd.pad === target) kbd.pending = null;
-    }
-  }
-  if (kbd.pad !== target || kbd.pending || now < kbd.until) kbd.raf = requestAnimationFrame(kbdStep);
-}
-
-// Запись диагностики (настройки → Клавиатура): по кадрам после каждого фокуса/потери фокуса
-const kbdLog = { rows: [], t0: 0, until: 0, raf: 0, label: "" };
-const KBD_LOG_COLS = "t_ms;событие;vv_h;vv_top;innerH;scrollY;tg_vh;ov_top;ov_bot;sheet_top;sheet_bot;sheet_scroll;field_top;pad;target";
-const kbdSnap = () => {
-  const vv = window.visualViewport, tg = window.Telegram?.WebApp;
-  const ov = document.querySelector(".overlay"), sh = document.querySelector(".overlay .sheet"), fa = document.activeElement;
-  const R = (el) => el ? el.getBoundingClientRect() : null, o = R(ov), s = R(sh), f = R(fa);
-  const n = (x) => x == null ? "" : Math.round(x * 10) / 10;
-  return [Math.round(performance.now() - kbdLog.t0), kbdLog.label, n(vv?.height), n(vv?.offsetTop), window.innerHeight, Math.round(window.scrollY),
-    n(tg?.viewportHeight), n(o?.top), n(o?.bottom), n(s?.top), n(s?.bottom), n(sh?.scrollTop), n(f?.top), n(kbd.pad), n(kbd.target)].join(";");
-};
-const kbdLogStart = (label) => {
-  if (!settingsState.kbdDebug) return;
-  kbdLog.label = label; kbdLog.t0 = performance.now(); kbdLog.until = kbdLog.t0 + 1600;
-  if (kbdLog.raf) return;
-  const tick = () => {
-    if (kbdLog.rows.length < 4000) kbdLog.rows.push(kbdSnap());
-    if (performance.now() < kbdLog.until) kbdLog.raf = requestAnimationFrame(tick); else kbdLog.raf = 0;
-  };
-  kbdLog.raf = requestAnimationFrame(tick);
-};
-const kbdLogText = () => `kbdMode=${settingsState.kbdMode}; ua=${navigator.userAgent}\n${KBD_LOG_COLS}\n${kbdLog.rows.join("\n")}`;
-
-// Подписка приложения на события клавиатуры/окна (монтируется один раз в AppInner)
-function useKbdViewportSync(mode) {
-  useEffect(() => {
-    const root = document.documentElement, vv = window.visualViewport, tg = window.Telegram?.WebApp;
-    const on = mode !== "classic";
-    root.classList.toggle("kbd-new", on);
-    if (!on) { for (const k of ["--kb-pad", "--sheet-cap"]) root.style.removeProperty(k); kbd.applied = ""; kbd.appliedCap = ""; kbd.pad = 0; return; }
-    kbd.lastH = window.innerHeight; kbd.fullH = kbd.fullH || window.innerHeight; kbd.pad = 0; kbd.applied = ""; kbd.appliedCap = "";
-    kbdKick(400);
-    const onIn = (e) => {
-      if (!isTextField(e.target)) return;
-      kbdLogStart("focusin");
-      const sheet = e.target.closest(".sheet");
-      kbd.pending = sheet ? { sheet, el: e.target, t0: performance.now() } : null;
-      kbdKick();
-    };
-    const onOut = () => { kbdLogStart("focusout"); kbd.lastOut = performance.now(); kbdKick(); };
-    const onTouch = (e) => { if (kbd.pending && e.target.closest && e.target.closest(".sheet")) kbd.pending = null; };   // пользователь сам крутит — не мешаем
-    const onSize = () => kbdKick(800);
-    // iOS на 2–3 кадра «прокручивает» страницу при сжатии окна; шторка зафиксирована, возвращаем прокрутку сразу
-    const onScroll = () => { if (window.scrollY !== 0 && document.querySelector(".overlay")) window.scrollTo(0, 0); };
-    // Страховка на случай, если событие о смене высоты не пришло: будим цикл анимации только при реальном расхождении
-    const poll = setInterval(() => {
-      const H = window.innerHeight;
-      let t = isTextField(document.activeElement) ? Math.round(H - kbdVisibleH()) : 0;
-      if (t < 60) t = 0;
-      if (Math.abs(t - kbd.target) > 2 || Math.abs(kbd.pad - kbd.target) > 0.5) kbdKick(400);
-    }, 300);
-    document.addEventListener("focusin", onIn); document.addEventListener("focusout", onOut);
-    document.addEventListener("touchstart", onTouch, { passive: true });
-    window.addEventListener("resize", onSize); window.addEventListener("orientationchange", onSize); window.addEventListener("scroll", onScroll, { passive: true });
-    if (vv) { vv.addEventListener("resize", onSize); vv.addEventListener("scroll", onScroll); }
-    if (tg && tg.onEvent) tg.onEvent("viewportChanged", onSize);
-    return () => {
-      clearInterval(poll);
-      document.removeEventListener("focusin", onIn); document.removeEventListener("focusout", onOut); document.removeEventListener("touchstart", onTouch);
-      window.removeEventListener("resize", onSize); window.removeEventListener("orientationchange", onSize); window.removeEventListener("scroll", onScroll);
-      if (vv) { vv.removeEventListener("resize", onSize); vv.removeEventListener("scroll", onScroll); }
-      if (tg && tg.offEvent) tg.offEvent("viewportChanged", onSize);
-      root.classList.remove("kbd-new");
-    };
-  }, [mode]);
-}
-
 // ── Keyboard-aware scroll ─────────────────────────────────────────────────
-// Режим «прежний»: слушаем visualViewport.resize и плавно подматываем .sheet к активному полю.
-// Режим «новый»: подкрутку делает kbdStep (см. выше) — здесь ничего не нужно.
+// Единственный правильный способ: слушаем visualViewport.resize,
+// когда клавиатура поднимается — плавно подматываем .sheet к активному полю.
 // scrollIntoView НЕ используется — он вызывает прыжки body.
 function useKeyboardScroll(sheetRef) {
   useEffect(() => {
     const vv = window.visualViewport;
-    if (!vv || kbdIsNew()) return;
+    if (!vv) return;
     let raf = null;
     const onResize = () => {
       if (raf) cancelAnimationFrame(raf);
@@ -1387,6 +1248,7 @@ function useKeyboardScroll(sheetRef) {
         const sheet = sheetRef.current;
         const active = document.activeElement;
         if (!sheet || !active || !sheet.contains(active)) return;
+        const sheetRect = sheet.getBoundingClientRect();
         const elRect = active.getBoundingClientRect();
         const vpBottom = vv.offsetTop + vv.height;
         // Сколько пикселей элемент выходит за нижнюю границу viewport
@@ -1401,25 +1263,9 @@ function useKeyboardScroll(sheetRef) {
   }, [sheetRef]);
 }
 
-// Блокируем прокрутку страницы под шторкой. Режим «новый»: body становится fixed (iOS игнорирует overflow:hidden
-// при фокусе на поле и всё равно прокручивает документ), позиция запоминается и возвращается при закрытии.
-let bodyLockCount = 0, bodyLockPrev = null;
+// Блокируем скролл body пока шторка открыта
 function useLockBodyScroll() {
   useEffect(() => {
-    if (kbdIsNew()) {
-      if (bodyLockCount++ === 0) {
-        const b = document.body.style, y = window.scrollY;
-        bodyLockPrev = { position: b.position, top: b.top, left: b.left, right: b.right, width: b.width, overflow: b.overflow, y };
-        b.position = "fixed"; b.top = `-${y}px`; b.left = "0"; b.right = "0"; b.width = "100%"; b.overflow = "hidden";
-      }
-      return () => {
-        if (--bodyLockCount === 0 && bodyLockPrev) {
-          const p = bodyLockPrev, b = document.body.style; bodyLockPrev = null;
-          b.position = p.position; b.top = p.top; b.left = p.left; b.right = p.right; b.width = p.width; b.overflow = p.overflow;
-          window.scrollTo(0, p.y);
-        }
-      };
-    }
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => { document.body.style.overflow = prev; };
@@ -1677,7 +1523,7 @@ function KeyboardDismissButton() {
     setVisible(false);
   };
   return (
-    <button className="kbd-dismiss-btn" style={kbdIsNew()?{top:"auto",bottom:"calc(var(--kb-pad, 0px) + 10px)"}:(top!=null?{top}:{bottom:16})} onClick={handleDismiss}>
+    <button className="kbd-dismiss-btn" style={top!=null?{top}:{bottom:16}} onClick={handleDismiss}>
       <IconKeyboard/>Скрыть
     </button>
   );
@@ -6411,18 +6257,7 @@ function ChipsRow({label, sub, value, options, onChange}) {
 function SettingsTab({toast}) {
   const s=useSettings();
   const [timerOn,setTimerOn]=useState(timerEnabled);
-  const [logText,setLogText]=useState("");
   const sample="2026-10-25";
-  const copyLog=async()=>{
-    const text=kbdLogText();
-    try{ await navigator.clipboard.writeText(text); toast("Лог скопирован"); setLogText(""); return; }catch{}
-    try{
-      const ta=document.createElement("textarea"); ta.value=text; ta.style.cssText="position:fixed;opacity:0;top:0"; document.body.appendChild(ta);
-      ta.select(); const ok=document.execCommand("copy"); document.body.removeChild(ta);
-      if(ok){ toast("Лог скопирован"); setLogText(""); return; }
-    }catch{}
-    setLogText(text); toast("Не удалось скопировать — лог ниже, выдели и скопируй");
-  };
   const reset=async()=>{
     if(!(await askConfirm("Сбросить все настройки к значениям по умолчанию?"))) return;
     resetSettings(); setTimerEnabled(true); setTimerOn(true);
@@ -6456,16 +6291,6 @@ function SettingsTab({toast}) {
       <ToggleRow label="Анимация персонажей" sub="Если выключить, все персонажи будут неподвижны" checked={s.animation} onChange={v=>setSetting("animation",v)}/>
       <ChipsRow label="Формат даты" sub="Только в приложении; в файле выгрузки формат не меняется" value={s.dateFormat}
         options={[["dmy",formatDateAs(sample,"dmy")],["mdy",formatDateAs(sample,"mdy")],["ymd",formatDateAs(sample,"ymd")]]} onChange={v=>setSetting("dateFormat",v)}/>
-
-      <div className="sec-lbl" style={{marginTop:28}}>Клавиатура</div>
-      <ChipsRow label="Поведение шторок при вводе" sub="«Новый» двигает шторку плавно вместе с клавиатурой, без скачков и проблесков страницы за ней. «Прежний» — как раньше" value={s.kbdMode}
-        options={[["new","Новый"],["classic","Прежний"]]} onChange={v=>{ setSetting("kbdMode",v); toast("Закрой и открой форму, чтобы применить"); }}/>
-      <ToggleRow label="Запись диагностики" sub="Для разбора скачков: пишет положение экрана по кадрам при открытии клавиатуры и смене поля" checked={s.kbdDebug} onChange={v=>{ setSetting("kbdDebug",v); }}/>
-      {s.kbdDebug&&<>
-        <button className="btn ghost set-test" onClick={copyLog}>Скопировать лог ({kbdLog.rows.length} строк)</button>
-        <button className="btn ghost set-test" onClick={()=>{ kbdLog.rows.length=0; setLogText(""); toast("Лог очищен"); }}>Очистить лог</button>
-        {logText&&<textarea readOnly className="set-log" value={logText} onFocus={e=>e.target.select()}/>}
-      </>}
 
       <div style={{height:28}}/>
       <button className="btn ghost" onClick={reset}>Сбросить настройки</button>
@@ -6501,7 +6326,6 @@ function AppInner() {
   useScrollTopOnChange(tab);
   const settings=useSettings();   // смена настроек перерисовывает всё приложение (даты, свайпы, таймер)
   useEffect(()=>{ document.documentElement.classList.toggle("no-anim", !settings.animation); },[settings.animation]);
-  useKbdViewportSync(settings.kbdMode);
 
   const showToast=(msg)=>{
     setToastMsg(msg);
