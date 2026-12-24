@@ -26,53 +26,82 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/** Сколько ждать ответа, прежде чем считать, что связи нет (холодный старт Railway укладывается). */
+const READ_TIMEOUT_MS = 30000;
+export const SAVE_TIMEOUT_MS = 25000;
+
 /**
  * Делает запрос с автоматическими повторами при сетевых сбоях или холодном
  * старте бэкенда (Railway иногда "просыпается" несколько секунд — первый
  * запрос может не дождаться ответа, особенно на нестабильном соединении/VPN).
  * Повторяем только при сетевых ошибках и 502/503/504 — не при 4xx, там
  * повтор не поможет (это ошибка запроса, а не временная недоступность).
+ * Зависшее соединение по таймауту не повторяем: ждать ещё столько же незачем.
  */
-async function request(method, path, body, attempt = 1, key = null) {
+async function send(method, path, body, timeoutMs, attempt = 1, key = null) {
   const MAX_ATTEMPTS = 3;
   if (method === "POST" && !key) key = newKey();
-  let res;
+  const ctrl = timeoutMs && typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  const again = async () => {
+    clearTimeout(timer);
+    await sleep(attempt * 800);
+    return send(method, path, body, timeoutMs, attempt + 1, key);
+  };
   try {
-    res = await fetch(`${API_URL}${path}`, {
-      method,
-      headers: {
-        "Content-Type": "application/json",
-        "x-init-data": getInitData(),
-        ...(key ? { "x-idempotency-key": key } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch (networkErr) {
-    // fetch сам бросает исключение при обрыве соединения/недоступности сервера
-    if (attempt < MAX_ATTEMPTS) {
-      await sleep(attempt * 800);
-      return request(method, path, body, attempt + 1, key);
+    let res;
+    try {
+      res = await fetch(`${API_URL}${path}`, {
+        method,
+        headers: {
+          "Content-Type": "application/json",
+          "x-init-data": getInitData(),
+          ...(key ? { "x-idempotency-key": key } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: ctrl?.signal,
+      });
+    } catch (networkErr) {
+      // fetch сам бросает исключение при обрыве соединения/недоступности сервера
+      if (!ctrl?.signal.aborted && attempt < MAX_ATTEMPTS) return again();
+      throw networkErr;
     }
-    throw networkErr;
-  }
 
-  if (!res.ok) {
-    const isRetryable = [502, 503, 504].includes(res.status);
-    if (isRetryable && attempt < MAX_ATTEMPTS) {
-      await sleep(attempt * 800);
-      return request(method, path, body, attempt + 1, key);
+    if (!res.ok) {
+      if ([502, 503, 504].includes(res.status) && attempt < MAX_ATTEMPTS) return again();
+      const err = new Error(`HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
-    const err = new Error(`HTTP ${res.status}`);
-    err.status = res.status;
-    throw err;
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
   }
-  return res.json();
 }
+
+// Счётчик изменяющих запросов: фоновая загрузка по нему понимает, что пока она
+// шла, пользователь что-то сохранил или удалил, и её ответ уже мог устареть.
+let writeSeq = 0;
+let writesInFlight = 0;
+export const writeState = () => ({ seq: writeSeq, inFlight: writesInFlight });
+
+async function request(method, path, body, { timeout } = {}) {
+  if (method === "GET") return send(method, path, body, timeout ?? READ_TIMEOUT_MS);
+  writeSeq++; writesInFlight++;
+  try {
+    return await send(method, path, body, timeout ?? 0);
+  } finally {
+    writeSeq++; writesInFlight--;
+  }
+}
+
+/** Ошибка из-за связи (а не из-за самих данных) — такое имеет смысл досылать позже. */
+export const isConnectionError = (e) => !e?.status || [409, 502, 503, 504].includes(e.status);
 
 export const api = {
   // ── Тренировки ──────────────────────────────────────────────────────────
   getWorkouts:      ()      => request("GET",    "/workouts"),
-  saveWorkout:      (w)     => request("POST",   "/workouts", w),
+  saveWorkout:      (w)     => request("POST",   "/workouts", w, { timeout: SAVE_TIMEOUT_MS }),
   deleteWorkout:    (id)    => request("DELETE", `/workouts/${id}`),
 
   // ── Шаблоны тренировок ──────────────────────────────────────────────────
@@ -86,7 +115,7 @@ export const api = {
     ...m,
     data: Object.fromEntries(
       Object.entries(m).filter(([k]) =>
-        !["id","name","date"].includes(k) && m[k] !== "" && m[k] != null
+        !["id","name","date","client_id"].includes(k) && m[k] !== "" && m[k] != null
       )
     ),
   }),
@@ -128,7 +157,8 @@ export const api = {
   // ── Заметки к упражнениям (техника/сетап) ─────────────────────────────────
   getExerciseNotes:   ()               => request("GET", "/exercise-notes"),
   saveExerciseNote:   (name, note)     => request("PUT", "/exercise-notes", { name, note }),
-  renameExerciseNote: (oldName, newName) => request("PUT", "/exercise-notes/rename", { old_name: oldName, new_name: newName }),
+  // Переименование/объединение целиком на сервере: тренировки, шаблоны, описание, рекорды
+  renameExercise: (oldName, newName) => request("POST", "/exercises/rename", { old_name: oldName, new_name: newName }),
 
   // ── Друзья ──────────────────────────────────────────────────────────────
   getInviteCode:      ()         => request("GET",    "/me/invite-link"),

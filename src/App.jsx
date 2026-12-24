@@ -1,5 +1,5 @@
-import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, Fragment } from "react";
-import { api, BOT_USERNAME } from "./api.js";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, Fragment, Component } from "react";
+import { api, BOT_USERNAME, isConnectionError, writeState } from "./api.js";
 
 /** Мой собственный Telegram user_id (строкой — как id приходят из API) —
  * нужен на фронте только для одной вещи: показать кнопку удаления у своих
@@ -1230,7 +1230,85 @@ function draftHasRealData(type, d) {
 function profileDraftLabels(pid) {
   return DRAFT_TYPES.filter(t => draftHasRealData(t, loadDraftFromStorage(t, pid))).map(t => DRAFT_LABELS[t]);
 }
-function clearProfileDrafts(pid) { DRAFT_TYPES.forEach(t => clearDraftFromStorage(t, pid)); }
+function clearProfileDrafts(pid) {
+  DRAFT_TYPES.forEach(t => clearDraftFromStorage(t, pid));
+  const rest = getOutbox().filter(i => String(i.pid) !== String(pid));
+  if (rest.length !== getOutbox().length) { try { setOutbox(rest); } catch(e) {} }
+}
+
+// Id записи, который придумывает телефон. Живёт в черновике, поэтому повторное
+// «Сохранить» (или досылка после обрыва связи) обновляет ту же запись, а не создаёт вторую.
+function newClientId() {
+  return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 6);
+}
+// Служебные поля запроса в состоянии приложения не нужны
+const stripSendFields = ({ client_id, profile_id, ...rest }) => rest;
+
+// ── Память вкладок: что было открыто и лента, чтобы переключение не сбрасывало ──
+const kept = new Map();
+function clearKept() { kept.clear(); }
+function useKept(key, initial) {
+  const [value, setValue] = useState(() => (kept.has(key) ? kept.get(key) : initial));
+  const set = useCallback((next) => setValue(prev => {
+    const v = typeof next === "function" ? next(prev) : next;
+    kept.set(key, v);
+    return v;
+  }), [key]);
+  return [value, set];
+}
+/** Позиция прокрутки у каждой вкладки своя. */
+function useTabScroll(tab) {
+  const saved = useRef({});
+  const prev = useRef(tab);
+  if (prev.current !== tab) saved.current[prev.current] = window.scrollY; // DOM ещё старой вкладки
+  useLayoutEffect(() => {
+    if (prev.current === tab) return;
+    prev.current = tab;
+    const y = saved.current[tab] || 0;
+    window.scrollTo(0, y);
+    requestAnimationFrame(() => { if (Math.abs(window.scrollY - y) > 2) window.scrollTo(0, y); });
+  }, [tab]);
+}
+
+// ── Очередь отправки: тренировки, сохранённые без связи ──
+// Элемент: { clientId, pid, payload, draft, at, error? }. Лежит в localStorage,
+// поэтому переживает закрытие приложения; досылается, когда появляется связь.
+const outboxKey = () => `gym_outbox_v1_u${getMyUserId()}`;
+let outboxItems = null;
+const outboxListeners = new Set();
+const sendingIds = new Set();
+function getOutbox() {
+  if (outboxItems === null) {
+    try { const v = JSON.parse(localStorage.getItem(outboxKey()) || "[]"); outboxItems = Array.isArray(v) ? v.filter(i => i && i.clientId && i.payload && Array.isArray(i.payload.exercises) && i.draft) : []; }
+    catch(e) { outboxItems = []; }
+  }
+  return outboxItems;
+}
+const emitOutbox = () => outboxListeners.forEach(f => f());
+function setOutbox(next) {
+  localStorage.setItem(outboxKey(), JSON.stringify(next)); // не записалось — бросаем, форма останется открытой
+  outboxItems = next;
+  emitOutbox();
+}
+function queueWorkout(item) {
+  setOutbox([...getOutbox().filter(i => i.clientId !== item.clientId &&
+    !(item.payload.id !== -1 && i.payload.id === item.payload.id)), item]);
+}
+const dropFromOutbox = (clientId) => setOutbox(getOutbox().filter(i => i.clientId !== clientId));
+function useOutbox() {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const f = () => setTick(t => t + 1);
+    outboxListeners.add(f);
+    f();
+    return () => { outboxListeners.delete(f); };
+  }, []);
+  return getOutbox();
+}
+
+// Замена названия упражнения в любом списке упражнений (после переименования на сервере)
+const renameInExercises = (list, oldLc, newName) => (list || []).map(e =>
+  (e.name || "").trim().toLowerCase() === oldLc ? { ...e, name: newName } : e);
 const activeProfileIdOf = (plist) => { const a = (plist || []).find(x => x.is_active) || (plist || [])[0]; return a ? a.id : null; };
 
 // ── Keyboard-aware scroll ─────────────────────────────────────────────────
@@ -1630,7 +1708,7 @@ function ExerciseHistorySheet({ name, history, note, onClose }) {
   );
 }
 
-function WorkoutSheet({ workouts, initial, draft, onSave, onClose, onMinimize, progressions = [], templates = [] }) {
+function WorkoutSheet({ workouts, initial, draft, onSave, onQueue, onClose, onMinimize, progressions = [], templates = [] }) {
   const isEdit = !!initial;
   // trueDefaultName — исходное сгенерированное имя ("Тренировка N" / имя при
   // редактировании), не зависящее от черновика. Используется только для проверки
@@ -1678,6 +1756,7 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onClose, onMinimize, p
       setTimer(t => t ? timerOnSetDone(t, Date.now(), owner ? owner.id : null) : t);
     }
   }, [exercises]);
+  const [clientId] = useState(()=>draft?.clientId || newClientId());
   const sheetRef = useRef(null);
   useKeyboardScroll(sheetRef);
   useLockBodyScroll();
@@ -1767,7 +1846,7 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onClose, onMinimize, p
   // уже введена пользователем и её жалко потерять по случайному крестику).
   const hasRealData = () => name.trim()!==trueDefaultName.trim() || exercises.some(e=>e.name.trim()||e.sets.some(setHasData));
 
-  const buildDraft = () => ({ name, date, exercises, appliedTemplateName, defaultName: trueDefaultName, timer, manualSec });
+  const buildDraft = () => ({ name, date, exercises, appliedTemplateName, defaultName: trueDefaultName, timer, manualSec, clientId });
 
   // Аварийное автосохранение: пишем в localStorage с небольшой задержкой после
   // каждого изменения (не на каждую букву). Сохраняем всегда, даже если пока
@@ -1775,7 +1854,7 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onClose, onMinimize, p
   // Переживает убийство процесса Telegram в фоне — не только сворачивание внутри приложения.
   useEffect(() => {
     const t = setTimeout(() => {
-      saveDraftToStorage("workout", { editId: isEdit?initial.id:null, name, date, exercises, appliedTemplateName, defaultName: trueDefaultName, timer, manualSec });
+      saveDraftToStorage("workout", { editId: isEdit?initial.id:null, name, date, exercises, appliedTemplateName, defaultName: trueDefaultName, timer, manualSec, clientId });
     }, 600);
     return () => clearTimeout(t);
   }, [name, date, exercises, appliedTemplateName, timer, manualSec]);
@@ -1867,7 +1946,9 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onClose, onMinimize, p
     const prevDur = isEdit ? (initial.duration_sec ?? null) : null;
     let dur = manualSec != null ? manualSec : (timer ? Math.floor(timerElapsed(timer, Date.now()) / 1000) : prevDur);
     if (manualSec == null && timer && dur < 60) dur = prevDur;
-    const payload={id:isEdit?initial.id:-1,name:name.trim()||defName,date,exercises:filtered,duration_sec:dur};
+    const pid=draftProfileId;
+    const payload={id:isEdit?initial.id:-1,name:name.trim()||defName,date,exercises:filtered,duration_sec:dur,
+      client_id:clientId, ...(pid!=null?{profile_id:Number(pid)}:{})};
     try{
       const res=await onSave(payload);
       clearDraftFromStorage("workout");
@@ -1875,6 +1956,14 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onClose, onMinimize, p
     }catch(e){
       // Раньше тут не было обработки: кнопка навсегда застревала на «Сохранение...» без
       // единого сообщения. Теперь форма остаётся открытой, данные на месте.
+      if(onQueue && isConnectionError(e)){
+        try{
+          onQueue({ clientId, pid, payload, at:Date.now(),
+            draft:{ editId:isEdit?initial.id:null, ...buildDraft(), timer: timer?timerPause(timer,Date.now()):null } });
+          clearDraftFromStorage("workout");
+          return;
+        }catch(err){ /* очередь не записалась — оставляем форму открытой */ }
+      }
       setSaveFailed(true);
       notify("Не удалось сохранить тренировку"+(e&&e.message?" ("+e.message+")":"")+".\nДанные не потеряны — проверь соединение и нажми «Сохранить» ещё раз.");
     }finally{
@@ -1885,6 +1974,7 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onClose, onMinimize, p
   // Свернуть: всегда сохраняем черновик (и в память, и на диск) — даже пустую
   // заготовку, чтобы ничего не терялось на любом этапе заполнения.
   const handleMinimize=()=>{
+    if(saving) return;
     const d = buildDraft();
     saveDraftToStorage("workout", { editId: isEdit?initial.id:null, ...d });
     onMinimize(d);
@@ -1892,6 +1982,7 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onClose, onMinimize, p
 
   // Закрыть крестиком: если есть данные — спросим подтверждение (можно случайно стереть тренировку)
   const handleCloseClick=async ()=>{
+    if(saving) return;
     if (hasRealData() && !(await askConfirm(saveFailed?"Сохранение не удалось — эти данные сейчас есть только на этом телефоне. Закрыть и потерять их?":"Закрыть без сохранения? Внесённые данные будут потеряны."))) return;
     clearDraftFromStorage("workout");
     onClose();
@@ -2112,6 +2203,7 @@ function TemplateSheet({ templates, workouts, initial, draft, onSave, onClose, o
   });
   const [showWorkoutPicker, setShowWorkoutPicker] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [clientId] = useState(()=>draft?.clientId || newClientId());
   const [saveFailed, setSaveFailed] = useState(false);
   const sheetRef = useRef(null);
   useKeyboardScroll(sheetRef);
@@ -2136,11 +2228,11 @@ function TemplateSheet({ templates, workouts, initial, draft, onSave, onClose, o
   const toggleExBilateral=(exId)=>setExercises(p=>p.map(e=>e.id===exId?{...e,bilateral:!e.bilateral}:e));
 
   const hasRealData = () => exercises.some(e=>e.name.trim());
-  const buildDraft = () => ({ name, exercises });
+  const buildDraft = () => ({ name, exercises, clientId });
 
   useEffect(() => {
     const t = setTimeout(() => {
-      saveDraftToStorage("template", { editId: isEdit?initial.id:null, name, exercises });
+      saveDraftToStorage("template", { editId: isEdit?initial.id:null, name, exercises, clientId });
     }, 600);
     return () => clearTimeout(t);
   }, [name, exercises]);
@@ -2167,7 +2259,7 @@ function TemplateSheet({ templates, workouts, initial, draft, onSave, onClose, o
   const handleSave = async () => {
     setSaving(true);
     const filtered = exercises.filter(e=>e.name.trim()).map(e=>({name:e.name.trim(), sets_count:Math.max(1,e.sets.length), bilateral:!!e.bilateral}));
-    const payload = { id: isEdit?initial.id:-1, name: name.trim()||defName, exercises: filtered };
+    const payload = { client_id: clientId, id: isEdit?initial.id:-1, name: name.trim()||defName, exercises: filtered };
     try {
       const res = await onSave(payload);
       clearDraftFromStorage("template");
@@ -2285,15 +2377,15 @@ function TemplatesView({templates, setTemplates, workouts, toast, templateDraft,
 
   const handleCreate=async(t)=>{
     const res=await api.saveTemplate(t);
-    const saved={...t,id:res.id};
-    setTemplates(p=>[saved,...p]);
+    const saved={...stripSendFields(t),id:res.id};
+    setTemplates(p=>[saved,...p.filter(x=>x.id!==res.id)]);
     setShowNew(false);
     setRestoredDraft(null);
     toast("Шаблон сохранён ✓");
   };
   const handleUpdate=async(t)=>{
     await api.saveTemplate(t);
-    setTemplates(p=>p.map(x=>x.id===t.id?t:x));
+    setTemplates(p=>p.map(x=>x.id===t.id?stripSendFields(t):x));
     setEditId(null); setDetailId(t.id);
     setRestoredDraft(null);
     toast("Изменения сохранены ✓");
@@ -2378,14 +2470,15 @@ function TemplatesView({templates, setTemplates, workouts, toast, templateDraft,
 function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraft, progressions=[], onProgressionsChange, templates=[], setTemplates, templateDraft, setTemplateDraft, isPremium, premiumChecked, reloadProgressions, progressionDraft, setProgressionDraft}) {
   const [showNew,setShowNew]=useState(false);
   const [editId,setEditId]=useState(null);
-  const [detailId,setDetailId]=useState(null);
+  const [detailId,setDetailId]=useKept("w.detail",null);
   const [renamingId,setRenamingId]=useState(null);
   const [renameVal,setRenameVal]=useState("");
   const [restoredDraft,setRestoredDraft]=useState(null); // черновик, восстановленный в текущей открытой шторке
-  const [showTemplates,setShowTemplates]=useState(false);
+  const [showTemplates,setShowTemplates]=useKept("w.templates",false);
   // Раздел «Прогрессия» переехал сюда же (над шаблонами) — своя под-страница,
   // тот же паттерн, что и showTemplates.
-  const [showProgression,setShowProgression]=useState(false);
+  const [showProgression,setShowProgression]=useKept("w.progression",false);
+  const outbox=useOutbox();
 
   // Если плашка-черновик шаблона восстанавливается кликом снаружи (пока мы,
   // допустим, смотрели список тренировок) — переходим в раздел шаблонов сами.
@@ -2396,7 +2489,7 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
   // Аналогично для черновика прогрессии — если он восстанавливается кликом
   // по плавающей плашке снаружи (мы на списке тренировок), открываем раздел.
   useEffect(()=>{
-    if(progressionDraft?.restoring) setShowProgression(true);
+    if(progressionDraft?.restoring){ setShowTemplates(false); setShowProgression(true); }
   },[progressionDraft]);
 
   const detail=detailId!=null?workouts.find(w=>w.id===detailId):null;
@@ -2413,6 +2506,8 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
   useEffect(()=>{
     if(workoutDraft?.restoring){
       setRestoredDraft(workoutDraft);
+      // вкладка помнит, где была — форма рисуется на списке тренировок, возвращаемся к нему
+      setShowTemplates(false); setShowProgression(false); setDetailId(null);
       if(workoutDraft.editId!=null){ setEditId(workoutDraft.editId); setDetailId(null); }
       else { setShowNew(true); }
       setWorkoutDraft(null);
@@ -2426,53 +2521,13 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
   // редактировании — иначе правка старой тренировки могла бы задвоить лог.
   // Ничего не блокирует и не бросает ошибку наружу: если прогрессий нет
   // (progressions=[]) — цикл просто не находит совпадений и не делает ничего.
-  const autoLogProgress = async (workoutId, savedExercises) => {
-    if(!progressions.length) return;
-    let touched = false;
-    const failed = [];
-    for(const ex of savedExercises){
-      const lc = ex.name.trim().toLowerCase();
-      const prog = progressions.find(p=>p.exercise_name_lc===lc && p.status==="active" && p.next_session);
-      if(!prog) continue;
-      // унилатеральные прогрессии считаются по Л/П сетам, обычные — по билатеральным
-      const workingSets = prog.unilateral
-        ? ex.sets.filter(s=>s.bilateral ? (s.weightL!=="" && s.repsL!=="" && s.weightR!=="" && s.repsR!=="") : (s.weight!=="" && s.reps!==""))
-        : ex.sets.filter(s=>!s.bilateral && s.weight!=="" && s.reps!=="");
-      if(!workingSets.length) continue;
-      const plannedSets = prog.next_session.planned_detail ? prog.next_session.planned_detail.length : prog.next_session.planned_sets;
-      const used = workingSets.slice(0, plannedSets);
-      const weight = Number(prog.unilateral ? (used[0].bilateral?used[0].weightL:used[0].weight) : used[0].weight);
-      const reps = Math.min(...used.map(s=>prog.unilateral
-        ? (s.bilateral?Math.min(Number(s.repsL),Number(s.repsR)):Number(s.reps))
-        : Number(s.reps)));
-      const plannedW = prog.next_session.planned_weight;
-      if(plannedW && Math.abs(weight-plannedW)/plannedW > 0.2){
-        if(!(await askConfirm(`Вес по прогрессии «${prog.exercise_name}» сильно отличается от плана (план ${plannedW} кг, введено ${weight} кг). Всё равно засчитать в прогрессию?`)))continue;
-      }
-      const payload = { actual_weight: weight, actual_reps: reps, actual_sets: used.length, workout_id: workoutId };
-      // план детализирован по каждому подходу — пишем и факт по каждому подходу, а не только сводку
-      if(prog.next_session.planned_detail){
-        payload.actual_detail = used.map(s=>s.bilateral
-          ? { weightL:Number(s.weightL), repsL:Number(s.repsL), weightR:Number(s.weightR), repsR:Number(s.repsR) }
-          : { weight:Number(s.weight), reps:Number(s.reps) });
-      }
-      try{
-        await api.logProgressionSession(prog.id, prog.next_session.id, payload);
-        touched = true;
-      }catch(e){ failed.push(prog.exercise_name); /* тренировка уже сохранена — не откатываем, но сообщаем ниже */ }
-    }
-    if(touched && onProgressionsChange){
-      try{ const fresh = await api.getProgressions(); onProgressionsChange(fresh); }catch(e){}
-    }
-    if(failed.length){
-      notify("Тренировка сохранена, но прогрессия не обновилась: "+failed.join(", ")+".\nОткрой прогрессию и внеси результат этой тренировки вручную.");
-    }
-  };
+  const autoLogProgress = (workoutId, savedExercises) =>
+    logProgressFor(progressions, onProgressionsChange, workoutId, savedExercises);
 
   const handleCreate=async(w)=>{
     const res=await api.saveWorkout(w);
-    const saved={...w,id:res.id};
-    setWorkouts(p=>[...p,saved]);
+    const saved={...stripSendFields(w),id:res.id};
+    setWorkouts(p=>[...p.filter(x=>x.id!==res.id),saved]);
     setShowNew(false);
     setRestoredDraft(null);
     toast("Тренировка сохранена ✓");
@@ -2480,7 +2535,7 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
   };
   const handleUpdate=async(w)=>{
     await api.saveWorkout(w);
-    setWorkouts(p=>p.map(x=>x.id===w.id?w:x));
+    setWorkouts(p=>p.map(x=>x.id===w.id?stripSendFields(w):x));
     setEditId(null); setDetailId(w.id);
     setRestoredDraft(null);
     toast("Изменения сохранены ✓");
@@ -2501,6 +2556,25 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
     setWorkouts(p=>p.map(x=>x.id===id?updated:x));
     setRenamingId(null);
   };
+
+  // Связи нет: кладём в очередь и закрываем форму — отправится само
+  const handleQueue=(item)=>{
+    queueWorkout(item);
+    setShowNew(false); setEditId(null); setRestoredDraft(null);
+    toast("Нет связи — отправлю сама, как появится");
+  };
+  // Открыть неотправленную тренировку снова как черновик
+  const openPending=(item)=>{
+    if(sendingIds.has(item.clientId)){ toast("Уже отправляется…"); return; }
+    guardOpen(()=>{
+      const d={...item.draft};
+      if(d.editId!=null && !workouts.some(w=>w.id===d.editId)) d.editId=null;
+      saveDraftToStorage("workout",d);
+      try{ dropFromOutbox(item.clientId); }catch(e){}
+      setWorkoutDraft({...d,restoring:true});
+    });
+  };
+  const pending=outbox.filter(i=>String(i.pid)===String(draftProfileId));
 
   const handleMinimize=(draftData)=>{
     setShowNew(false);
@@ -2529,18 +2603,19 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
   // блока внизу (чтобы не путать со старой уже сохранённой версией при редактировании).
   const listDraft = workoutDraft && !workoutDraft.restoring ? workoutDraft : null;
 
-  let listItems = [...workouts].sort((a,b)=>b.date.localeCompare(a.date)).map(w=>({isDraft:false,w}));
+  const pendingIds = new Set(pending.map(i=>i.payload.id).filter(id=>id!==-1));
+  let listItems = [...workouts].filter(w=>!pendingIds.has(w.id)).sort((a,b)=>b.date.localeCompare(a.date)).map(w=>({isDraft:false,w}));
+  const itemDate = (it) => it.isDraft ? it.draft.date : it.isPending ? it.item.payload.date : it.w.date;
+  if(pending.length){
+    listItems = [...pending.map(item=>({isPending:true,item})), ...listItems].sort((a,b)=>itemDate(b).localeCompare(itemDate(a)));
+  }
   if(listDraft){
-    const foundIdx = listDraft.editId!=null ? listItems.findIndex(item=>item.w.id===listDraft.editId) : -1;
+    const foundIdx = listDraft.editId!=null ? listItems.findIndex(item=>item.w?.id===listDraft.editId) : -1;
     if(foundIdx!==-1){
       listItems[foundIdx] = {isDraft:true,draft:listDraft};
     }else{
       listItems.push({isDraft:true,draft:listDraft});
-      listItems.sort((a,b)=>{
-        const da=a.isDraft?a.draft.date:a.w.date;
-        const db=b.isDraft?b.draft.date:b.w.date;
-        return db.localeCompare(da);
-      });
+      listItems.sort((a,b)=>itemDate(b).localeCompare(itemDate(a)));
     }
   }
 
@@ -2601,7 +2676,7 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
         ))}
       <hr className="divider"/>
       <button className="btn danger" onClick={()=>handleDelete(detail.id)}>Удалить тренировку</button>
-      {editTarget&&<WorkoutSheet workouts={workouts} initial={editTarget} draft={draft} onSave={handleUpdate} onClose={handleSheetClose} onMinimize={handleMinimize} progressions={progressions} templates={templates}/>}
+      {editTarget&&<WorkoutSheet workouts={workouts} initial={editTarget} draft={draft} onSave={handleUpdate} onQueue={handleQueue} onClose={handleSheetClose} onMinimize={handleMinimize} progressions={progressions} templates={templates}/>}
     </div>
   );
 
@@ -2610,9 +2685,19 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
       <button className="btn ghost" style={{marginBottom:10}} onClick={()=>setShowProgression(true)}><IconProgression/>Прогрессия{!isPremium&&premiumChecked&&<span className="prog-lock-dot">🔒</span>}</button>
       <button className="btn ghost" style={{marginBottom:10}} onClick={()=>setShowTemplates(true)}><IconTemplate/>Шаблоны тренировок</button>
       <button className="btn" onClick={()=>guardOpen(()=>setShowNew(true))}><IconPlus/>Новая тренировка</button>
-      {workouts.length===0 && !listDraft
+      {workouts.length===0 && !listDraft && !pending.length
         ?<div className="empty"><div className="empty-icon">🏋️</div>Тренировок пока нет.<br/>Начни первую!</div>
-        :listItems.map((item,i,arr)=>item.isDraft?(
+        :listItems.map((item,i,arr)=>item.isPending?(
+          <div key={"p"+item.item.clientId} className="card draft-card pending-card" onClick={()=>openPending(item.item)}>
+            <div style={{minWidth:0}}>
+              <div className="card-title">{item.item.payload.name}</div>
+              <div className="card-sub">{formatDate(item.item.payload.date)} · {item.item.error?"сервер не принял — открой и проверь":sendingIds.has(item.item.clientId)?"отправляется…":"ждёт отправки"}</div>
+            </div>
+            <div style={{display:"flex",alignItems:"center",gap:10,flexShrink:0}}>
+              <span className="draft-pill">Не отправлено</span><IconChevron/>
+            </div>
+          </div>
+        ):item.isDraft?(
           <div key="draft-card" className="card draft-card" onClick={()=>setWorkoutDraft(prev=>({...prev,restoring:true}))}>
             <div style={{minWidth:0}}>
               <div className="card-title">{item.draft.name||"Тренировка"}</div>
@@ -2633,40 +2718,111 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
             </div>
           </div>
         ))}
-      {showNew&&<WorkoutSheet workouts={workouts} initial={null} draft={draft} onSave={handleCreate} onClose={handleSheetClose} onMinimize={handleMinimize} progressions={progressions} templates={templates}/>}
-      {editTarget&&<WorkoutSheet workouts={workouts} initial={editTarget} draft={draft} onSave={handleUpdate} onClose={handleSheetClose} onMinimize={handleMinimize} progressions={progressions} templates={templates}/>}
+      {showNew&&<WorkoutSheet workouts={workouts} initial={null} draft={draft} onSave={handleCreate} onQueue={handleQueue} onClose={handleSheetClose} onMinimize={handleMinimize} progressions={progressions} templates={templates}/>}
+      {editTarget&&<WorkoutSheet workouts={workouts} initial={editTarget} draft={draft} onSave={handleUpdate} onQueue={handleQueue} onClose={handleSheetClose} onMinimize={handleMinimize} progressions={progressions} templates={templates}/>}
     </div>
   );
 }
 
+async function logProgressFor(progressions, onProgressionsChange, workoutId, savedExercises) {
+  if(!progressions.length) return;
+  let touched = false;
+  const failed = [];
+  for(const ex of savedExercises){
+    const lc = ex.name.trim().toLowerCase();
+    const prog = progressions.find(p=>p.exercise_name_lc===lc && p.status==="active" && p.next_session);
+    if(!prog) continue;
+    // унилатеральные прогрессии считаются по Л/П сетам, обычные — по билатеральным
+    const workingSets = prog.unilateral
+      ? ex.sets.filter(s=>s.bilateral ? (s.weightL!=="" && s.repsL!=="" && s.weightR!=="" && s.repsR!=="") : (s.weight!=="" && s.reps!==""))
+      : ex.sets.filter(s=>!s.bilateral && s.weight!=="" && s.reps!=="");
+    if(!workingSets.length) continue;
+    const plannedSets = prog.next_session.planned_detail ? prog.next_session.planned_detail.length : prog.next_session.planned_sets;
+    const used = workingSets.slice(0, plannedSets);
+    const weight = Number(prog.unilateral ? (used[0].bilateral?used[0].weightL:used[0].weight) : used[0].weight);
+    const reps = Math.min(...used.map(s=>prog.unilateral
+      ? (s.bilateral?Math.min(Number(s.repsL),Number(s.repsR)):Number(s.reps))
+      : Number(s.reps)));
+    const plannedW = prog.next_session.planned_weight;
+    if(plannedW && Math.abs(weight-plannedW)/plannedW > 0.2){
+      if(!(await askConfirm(`Вес по прогрессии «${prog.exercise_name}» сильно отличается от плана (план ${plannedW} кг, введено ${weight} кг). Всё равно засчитать в прогрессию?`)))continue;
+    }
+    const payload = { actual_weight: weight, actual_reps: reps, actual_sets: used.length, workout_id: workoutId };
+    // план детализирован по каждому подходу — пишем и факт по каждому подходу, а не только сводку
+    if(prog.next_session.planned_detail){
+      payload.actual_detail = used.map(s=>s.bilateral
+        ? { weightL:Number(s.weightL), repsL:Number(s.repsL), weightR:Number(s.weightR), repsR:Number(s.repsR) }
+        : { weight:Number(s.weight), reps:Number(s.reps) });
+    }
+    try{
+      await api.logProgressionSession(prog.id, prog.next_session.id, payload);
+      touched = true;
+    }catch(e){ failed.push(prog.exercise_name); /* тренировка уже сохранена — не откатываем, но сообщаем ниже */ }
+  }
+  if(touched && onProgressionsChange){
+    try{ const fresh = await api.getProgressions(); onProgressionsChange(fresh); }catch(e){}
+  }
+  if(failed.length){
+    notify("Тренировка сохранена, но прогрессия не обновилась: "+failed.join(", ")+".\nОткрой прогрессию и внеси результат этой тренировки вручную.");
+  }
+}
+
 // ── ExercisesTab ──────────────────────────────────────────────────────────
-function ExercisesTab({workouts, setWorkouts, toast}) {
-  const [selected,setSelected]=useState(null);
+function ExercisesTab({workouts, toast, onRenamed}) {
+  const [selected,setSelected]=useKept("e.selected",null);
   const [renamingEx,setRenamingEx]=useState(false);
   const [renameExVal,setRenameExVal]=useState("");
   useSwipeBack(()=>setSelected(null), !!selected);
   useScrollTopOnChange(selected);
 
   // Общие описания упражнений (техника, сетап и т.д.) — по имени, не по конкретной тренировке.
+  // Правило: на сервер уходит только то, что пользователь напечатал сам, и только после
+  // того, как описания загрузились — иначе пустое поле затрёт настоящее описание.
   const [notes,setNotes]=useState({});
-  const [notesLoaded,setNotesLoaded]=useState(false);
+  const [notesState,setNotesState]=useState("loading"); // loading | ok | error
+  const loadNotes=()=>{
+    setNotesState("loading");
+    api.getExerciseNotes().then(d=>{setNotes(d||{});setNotesState("ok");}).catch(()=>setNotesState("error"));
+  };
+  useEffect(loadNotes,[]);
+  const notePending=useRef(null); // {name, text} — напечатано, но ещё не отправлено
+  const noteTimer=useRef(null);
+  const flushNote=()=>{
+    clearTimeout(noteTimer.current);
+    const p=notePending.current;
+    if(!p) return Promise.resolve();
+    notePending.current=null;
+    return api.saveExerciseNote(p.name,p.text).catch(()=>{
+      if(!notePending.current) notePending.current=p; // повторим при следующем случае
+      toast("Описание не сохранилось — нет связи");
+    });
+  };
+  const flushRef=useRef(flushNote); flushRef.current=flushNote;
+  // Досылаем при выходе из упражнения, уходе с вкладки и сворачивании приложения
   useEffect(()=>{
-    api.getExerciseNotes().then(d=>{setNotes(d||{});setNotesLoaded(true);}).catch(()=>setNotesLoaded(true));
-  },[]);
+    const onHide=()=>{ if(document.visibilityState==="hidden") flushRef.current(); };
+    document.addEventListener("visibilitychange",onHide);
+    return ()=>{ document.removeEventListener("visibilitychange",onHide); flushRef.current(); };
+  },[selected]);
   const noteKey = selected ? selected.trim().toLowerCase() : null;
   const noteVal = noteKey!=null ? (notes[noteKey] ?? "") : "";
-  const setNoteVal = (v) => setNotes(prev=>({...prev,[noteKey]:v}));
-  // Автосохранение с задержкой, как и остальные черновики в приложении — но
-  // только после того, как исходные заметки уже загружены (иначе можем
-  // случайно затереть существующую заметку пустой строкой до загрузки).
-  useEffect(()=>{
-    if(!selected || !notesLoaded) return;
-    const t=setTimeout(()=>{ api.saveExerciseNote(selected, notes[noteKey] ?? "").catch(()=>{}); }, 600);
-    return ()=>clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[selected, notesLoaded, notes[noteKey]]);
+  const setNoteVal = (v) => {
+    setNotes(prev=>({...prev,[noteKey]:v}));
+    notePending.current={name:selected,text:v};
+    clearTimeout(noteTimer.current);
+    noteTimer.current=setTimeout(()=>flushRef.current(),600);
+  };
 
-  const allNames=[...new Set(workouts.flatMap(w=>w.exercises.map(e=>e.name.trim()).filter(Boolean)))].sort((a,b)=>a.localeCompare(b,"ru"));
+  // Список названий и счётчики — за один проход по истории (раньше на каждое название заново)
+  const {allNames,counts}=useMemo(()=>{
+    const names=new Set(), counts=new Map();
+    workouts.forEach(w=>{
+      const inThis=new Set();
+      w.exercises.forEach(e=>{ const n=e.name.trim(); if(n){ names.add(n); inThis.add(n.toLowerCase()); } });
+      inThis.forEach(k=>counts.set(k,(counts.get(k)||0)+1));
+    });
+    return {allNames:[...names].sort((a,b)=>a.localeCompare(b,"ru")), counts};
+  },[workouts]);
   const getHistory=(name)=>{
     const lc=name.toLowerCase(),rows=[];
     workouts.forEach(w=>w.exercises.forEach(e=>{if(e.name.trim().toLowerCase()===lc)rows.push({workout:w,exercise:e});}));
@@ -2674,32 +2830,34 @@ function ExercisesTab({workouts, setWorkouts, toast}) {
   };
 
   const startRenameEx=()=>{setRenameExVal(selected);setRenamingEx(true);};
+  const renameBusy=useRef(false); // Enter и потеря фокуса не должны запустить дважды
   const commitRenameEx=async()=>{
+    if(renameBusy.current) return;
     const newName=renameExVal.trim();
     if(!newName||newName===selected){setRenamingEx(false);return;}
-    const lc=selected.toLowerCase();
-    // Update all workouts that contain this exercise name
-    const toUpdate=workouts.filter(w=>w.exercises.some(e=>e.name.trim().toLowerCase()===lc));
-    await Promise.all(toUpdate.map(w=>{
-      const updated={...w,exercises:w.exercises.map(e=>e.name.trim().toLowerCase()===lc?{...e,name:newName}:e)};
-      return api.saveWorkout(updated).then(()=>updated);
-    })).then(updatedList=>{
-      setWorkouts(prev=>prev.map(w=>{
-        const found=updatedList.find(u=>u.id===w.id);
-        return found||w;
-      }));
-    });
-    // Переносим заметку с описанием техники на новое имя вместе с самим упражнением
-    const newLc=newName.trim().toLowerCase();
-    api.renameExerciseNote(selected,newName).catch(()=>{});
-    setNotes(prev=>{
-      if(!(lc in prev)) return prev;
-      const {[lc]:val,...rest}=prev;
-      return {...rest,[newLc]:val};
-    });
-    toast(`«${selected}» → «${newName}» ✓`);
-    setSelected(newName);
-    setRenamingEx(false);
+    renameBusy.current=true;
+    try{
+      await flushNote();
+      const res=await api.renameExercise(selected,newName);
+      const oldLc=selected.trim().toLowerCase(), newLc=newName.toLowerCase();
+      const merged=oldLc!==newLc && counts.has(newLc);
+      setNotes(prev=>{
+        const next={...prev}; delete next[oldLc];
+        if(res.note) next[newLc]=res.note; else delete next[newLc];
+        return next;
+      });
+      onRenamed(oldLc,newName,res);
+      toast(merged?`Объединено с «${newName}» ✓`:`«${selected}» → «${newName}» ✓`);
+      setSelected(newName);
+      setRenamingEx(false);
+    }catch(e){
+      setRenamingEx(false);
+      notify(e&&e.status===404
+        ?"Переименование не поддерживается сервером — сначала обнови main.py."
+        :"Не получилось переименовать — проверь соединение и повтори.");
+    }finally{
+      renameBusy.current=false;
+    }
   };
 
   if(selected){
@@ -2726,8 +2884,9 @@ function ExercisesTab({workouts, setWorkouts, toast}) {
           placeholder="Сетап, техника выполнения, на что обратить внимание..."
           value={noteVal}
           onChange={e=>setNoteVal(e.target.value)}
-          disabled={!notesLoaded}
+          disabled={notesState!=="ok"}
         />
+        {notesState==="error"&&<button className="btn ghost" style={{marginTop:8}} onClick={loadNotes}>Описание не загрузилось — повторить</button>}
         <div className="sec-lbl">{history.length} записей</div>
         <ExerciseHistoryList history={history}/>
       </div>
@@ -2740,7 +2899,7 @@ function ExercisesTab({workouts, setWorkouts, toast}) {
         :<>
           <div className="sec-lbl">{allNames.length} упражнений</div>
           {allNames.map(name=>{
-            const count=workouts.filter(w=>w.exercises.some(e=>e.name.trim().toLowerCase()===name.toLowerCase())).length;
+            const count=counts.get(name.toLowerCase())||0;
             return(
               <div key={name} className="card" onClick={()=>setSelected(name)}>
                 <div style={{minWidth:0}}>
@@ -3711,6 +3870,7 @@ function MeasurementSheet({measurements, initial, draft, onSave, onClose, onMini
   });
   const [saving,setSaving]=useState(false);
   const [saveFailed,setSaveFailed]=useState(false);
+  const [clientId]=useState(()=>draft?.clientId||newClientId());
   const sheetRef=useRef(null);
   useKeyboardScroll(sheetRef);
   useLockBodyScroll();
@@ -3760,11 +3920,11 @@ function MeasurementSheet({measurements, initial, draft, onSave, onClose, onMini
   })();
 
   const hasRealData = () => Object.values(vals).some(v=>v!==""&&v!=null) || Object.values(customVals).some(v=>v!==""&&v!=null);
-  const buildDraft = () => ({ name, date, vals, customVals });
+  const buildDraft = () => ({ name, date, vals, customVals, clientId });
 
   useEffect(() => {
     const t = setTimeout(() => {
-      saveDraftToStorage("measurement", { editId: isEdit?initial.id:null, name, date, vals, customVals });
+      saveDraftToStorage("measurement", { editId: isEdit?initial.id:null, name, date, vals, customVals, clientId });
     }, 600);
     return () => clearTimeout(t);
   }, [name, date, vals, customVals]);
@@ -3775,7 +3935,7 @@ function MeasurementSheet({measurements, initial, draft, onSave, onClose, onMini
       .map(f=>({name:f.name,unit:f.unit,value:(customVals[normName(f.name)]||"").trim()}))
       .filter(c=>c.value!=="");
     try{
-      await onSave({id:isEdit?initial.id:-1,name:name.trim()||defName,date,...vals,...(custom.length?{custom}:{})});
+      await onSave({id:isEdit?initial.id:-1,name:name.trim()||defName,date,...vals,...(custom.length?{custom}:{}),client_id:clientId});
       clearDraftFromStorage("measurement");
     }catch(e){
       setSaveFailed(true);
@@ -4427,16 +4587,16 @@ function WeightChartCard({ points, onOpen, emptyText = null }) {
 function MeasurementsTab({measurements,setMeasurements,weighIns,setWeighIns,layoutTiles,setLayoutTiles,customFields,setCustomFields,toast,measurementDraft,setMeasurementDraft}) {
   const [showNew,setShowNew]=useState(false);
   const [editId,setEditId]=useState(null);
-  const [detailId,setDetailId]=useState(null);
+  const [detailId,setDetailId]=useKept("m.detail",null);
   const [renamingId,setRenamingId]=useState(null);
   const [renameVal,setRenameVal]=useState("");
   const [restoredDraft,setRestoredDraft]=useState(null);
   // Экран «Вес» (график + список). Остаётся открытым «под» деталью замера, если
   // из списка веса открыть замер, — «Назад» из замера вернёт в список веса.
-  const [weightView,setWeightView]=useState(false);
+  const [weightView,setWeightView]=useKept("m.weight",false);
   const [weighInSheet,setWeighInSheet]=useState(null); // null | {initial: запись|null}
-  const [paramKey,setParamKey]=useState(null);   // деталь параметра (талия, грудь...) — открыта плиткой
-  const [layoutView,setLayoutView]=useState(false); // экран настройки показателей
+  const [paramKey,setParamKey]=useKept("m.param",null);   // деталь параметра (талия, грудь...) — открыта плиткой
+  const [layoutView,setLayoutView]=useKept("m.layout",false); // экран настройки показателей
 
   const detail=detailId!=null?measurements.find(m=>m.id===detailId):null;
   const editTarget=editId!=null?measurements.find(m=>m.id===editId):null;
@@ -4492,6 +4652,7 @@ function MeasurementsTab({measurements,setMeasurements,weighIns,setWeighIns,layo
   useEffect(()=>{
     if(measurementDraft?.restoring){
       setRestoredDraft(measurementDraft);
+      setWeightView(false); setParamKey(null); setLayoutView(false); setDetailId(null);
       if(measurementDraft.editId!=null){ setEditId(measurementDraft.editId); setDetailId(null); }
       else { setShowNew(true); }
       setMeasurementDraft(null);
@@ -4515,9 +4676,9 @@ function MeasurementsTab({measurements,setMeasurements,weighIns,setWeighIns,layo
   };
   const handleCreate=async(m)=>{
     const res=await api.saveMeasurement(m);
-    const saved={...m,id:res.id};
+    const saved={...stripSendFields(m),id:res.id};
     await syncMeasurementWeight(saved,null);
-    setMeasurements(p=>[...p,saved]);
+    setMeasurements(p=>[...p.filter(x=>x.id!==res.id),saved]);
     setShowNew(false);
     setRestoredDraft(null);
     toast("Замер сохранён ✓");
@@ -4526,7 +4687,7 @@ function MeasurementsTab({measurements,setMeasurements,weighIns,setWeighIns,layo
     const before=measurements.find(x=>x.id===m.id);
     await api.saveMeasurement(m);
     await syncMeasurementWeight(m,before);
-    setMeasurements(p=>p.map(x=>x.id===m.id?m:x));
+    setMeasurements(p=>p.map(x=>x.id===m.id?stripSendFields(m):x));
     setEditId(null); setDetailId(m.id);
     setRestoredDraft(null);
     toast("Изменения сохранены ✓");
@@ -4827,8 +4988,8 @@ function ProfileCreateSheet({onSave, onClose}) {
 
 // ── FriendProfileView (только просмотр) ──────────────────────────────────
 function FriendProfileView({friendId, onBack, onRemove}) {
-  const [data,setData]=useState(null);
-  const [loading,setLoading]=useState(true);
+  const [data,setData]=useState(()=>kept.get("friend:"+friendId) || null);
+  const [loading,setLoading]=useState(()=>!kept.has("friend:"+friendId));
   const [subTab,setSubTab]=useState(0);
   const [selectedEx,setSelectedEx]=useState(null);
   // Экраны веса и показателей друга (график + список) — как у себя на вкладке «Замеры», только чтение.
@@ -4842,7 +5003,7 @@ function FriendProfileView({friendId, onBack, onRemove}) {
   useScrollTopOnChange(selectedEx || (weightView?"w":paramKey?`p${paramKey}`:null));
 
   useEffect(()=>{
-    api.getFriendProfile(friendId).then(d=>{setData(d);setLoading(false);}).catch(()=>setLoading(false));
+    api.getFriendProfile(friendId).then(d=>{kept.set("friend:"+friendId,d);setData(d);setLoading(false);}).catch(()=>setLoading(false));
   },[friendId]);
 
   if(loading) return (
@@ -5379,17 +5540,31 @@ function FeedPost({post, onLikeToggle, onCommentAdd, onCommentDelete, onOpenAuth
 }
 
 function FeedSection({onOpenAuthor}) {
-  const [posts,setPosts]=useState([]);
-  const [loading,setLoading]=useState(true);
+  const [posts,setPosts]=useState(()=>kept.get("feed")?.posts || []);
+  const [loading,setLoading]=useState(()=>!kept.has("feed"));
   const [loadingMore,setLoadingMore]=useState(false);
-  const [nextBefore,setNextBefore]=useState(null);
+  const [nextBefore,setNextBefore]=useState(()=>kept.get("feed")?.next ?? null);
   const [error,setError]=useState(false);
+  const postsRef=useRef(posts); postsRef.current=posts;
+  const loadedRef=useRef(kept.has("feed"));
+  useEffect(()=>{ if(loadedRef.current) kept.set("feed",{posts,next:nextBefore}); },[posts,nextBefore]);
 
   const load=async(before)=>{
     try{
       const res=await api.getFeed(before);
-      setPosts(prev=> before ? [...prev, ...res.posts] : res.posts);
-      setNextBefore(res.next_before);
+      if(before){
+        setPosts(prev=>[...prev, ...res.posts]);
+        setNextBefore(res.next_before);
+      }else{
+        // свежая первая страница + уже подгруженные более старые посты
+        const key=p=>p.post_type+":"+p.post_id;
+        const last=res.posts.length?key(res.posts[res.posts.length-1]):null;
+        const at=last?postsRef.current.findIndex(p=>key(p)===last):-1;
+        const tail=at>=0&&res.next_before?postsRef.current.slice(at+1):[];
+        setPosts([...res.posts,...tail]);
+        if(!tail.length) setNextBefore(res.next_before);
+      }
+      loadedRef.current=true;
       setError(false);
     }catch(e){
       setError(true);
@@ -5437,7 +5612,7 @@ function FeedSection({onOpenAuthor}) {
   };
 
   if(loading) return <div className="loading"><div className="spinner"/><div>Загрузка...</div></div>;
-  if(error) return <div className="empty" style={{paddingTop:24}}><div className="empty-icon">⚠️</div>Не удалось загрузить ленту</div>;
+  if(error && !posts.length) return <div className="empty" style={{paddingTop:24}}><div className="empty-icon">⚠️</div>Не удалось загрузить ленту</div>;
 
   return (
     <>
@@ -5457,10 +5632,10 @@ function FeedSection({onOpenAuthor}) {
 }
 
 function CommunityTab({friends, setFriends, toast, badge, onBadgeChange, reloadBadge}) {
-  const [view,setView]=useState(null); // null | "news" | "friends"
+  const [view,setView]=useKept("c.view",null); // null | "news" | "friends"
   // Профиль друга, открытый тапом по посту в ленте. Лента при этом остаётся в дереве
   // (просто скрыта), чтобы по «Назад» не перезагружаться с нуля и не терять подгруженные посты.
-  const [openFriendId,setOpenFriendId]=useState(null);
+  const [openFriendId,setOpenFriendId]=useKept("c.friend",null);
   const [feedKey,setFeedKey]=useState(0);
   useScrollTopOnChange(openFriendId);
   const handleRemoveOpenFriend=async()=>{
@@ -5469,6 +5644,7 @@ function CommunityTab({friends, setFriends, toast, badge, onBadgeChange, reloadB
     await api.removeFriend(id);
     setFriends(prev=>prev.filter(f=>f.id!==id));
     setOpenFriendId(null);
+    kept.delete("feed");
     setFeedKey(k=>k+1); // посты бывшего друга должны уйти из ленты
   };
 
@@ -6155,7 +6331,8 @@ function ProfileTab({profiles, workouts, setProfiles, onProfileSwitch, toast, ac
   const handleDelete=async(id)=>{
     const wasActiveBefore=profiles.find(p=>p.id===id)?.is_active;
     let msg="Удалить профиль? Все его тренировки, упражнения и замеры удалятся без возможности восстановления.";
-    const delLabels=wasActiveBefore?activeDraftLabels:profileDraftLabels(id);
+    const delLabels=[...(wasActiveBefore?activeDraftLabels:profileDraftLabels(id))];
+    if(getOutbox().some(i=>String(i.pid)===String(id))) delLabels.push("неотправленная тренировка");
     if(delLabels.length) msg+=`\n\nУ этого профиля есть несохранённый черновик (${delLabels.join(", ")}) — он тоже будет удалён.`;
     if(!(await askConfirm(msg)))return;
     try{
@@ -6323,7 +6500,8 @@ function AppInner() {
   const [communityBadge,setCommunityBadge]=useState({unread_news:false, pending_requests:0});
 
   useSwipeTabs(tab, setTab, 5);
-  useScrollTopOnChange(tab);
+  useTabScroll(tab);
+  const outbox=useOutbox();
   const settings=useSettings();   // смена настроек перерисовывает всё приложение (даты, свайпы, таймер)
   useEffect(()=>{ document.documentElement.classList.toggle("no-anim", !settings.animation); },[settings.animation]);
 
@@ -6363,6 +6541,21 @@ function AppInner() {
 
   // Только дневник (тренировки/замеры) — используется при переключении активного
   // профиля, когда список профилей и друзей не изменился, менять их незачем.
+  // Загрузка свежих данных. Если пока она шла пользователь что-то сохранил или удалил,
+  // ответ мог быть снят до этого изменения — тогда перезапрашиваем.
+  const loadFresh=async(fetchAll)=>{
+    const pause=(ms)=>new Promise(r=>setTimeout(r,ms));
+    let data=null;
+    for(let attempt=0;attempt<4;attempt++){
+      for(let w=0;writeState().inFlight>0 && w<100;w++) await pause(300);
+      const before=writeState();
+      data=await fetchAll();
+      const after=writeState();
+      if(!before.inFlight && !after.inFlight && before.seq===after.seq) return {data,stale:false};
+    }
+    return {data,stale:true};
+  };
+
   const reloadDiaryOnly=()=>{
     setLoading(true);
     Promise.all([api.getWorkouts(), api.getMeasurements(), api.getTemplates(), api.getWeighIns().catch(()=>[]), api.getMeasureLayout().catch(()=>({tiles:[]})), api.getCustomFields().catch(()=>({fields:[]})), api.getProfiles()])
@@ -6458,7 +6651,10 @@ function AppInner() {
     try{
       // Взвешивания — второстепенные данные: если эндпоинта нет (бэкенд ещё не
       // обновлён) или он не ответил, приложение всё равно должно открыться.
-      const [w,m,p,f,tpl,wi,lay,cf] = await Promise.all([api.getWorkouts(), api.getMeasurements(), api.getProfiles(), api.getFriends(), api.getTemplates(), api.getWeighIns().catch(()=>[]), api.getMeasureLayout().catch(()=>({tiles:[]})), api.getCustomFields().catch(()=>({fields:[]}))]);
+      const {data,stale} = await loadFresh(()=>Promise.all([api.getWorkouts(), api.getMeasurements(), api.getProfiles(), api.getFriends(), api.getTemplates(), api.getWeighIns().catch(()=>[]), api.getMeasureLayout().catch(()=>({tiles:[]})), api.getCustomFields().catch(()=>({fields:[]}))]));
+      const [w,m,p,f,tpl,wi,lay,cf] = data;
+      // всё ещё что-то меняется, а на экране уже есть данные — не затираем их
+      if(!(stale && shownFromCache)){
       setWorkouts([...w].reverse()); // сервер даёт DESC, нам нужен ASC для логики
       setMeasurements([...m].reverse());
       setWeighIns(wi);
@@ -6467,6 +6663,7 @@ function AppInner() {
       setTemplates(tpl); // шаблоны сортировкой по дате не завязаны — оставляем как отдаёт сервер (новые сверху)
       setProfiles(p);
       setFriends(f);
+      }
       setLoading(false);
       if(justAddedFriend) showToast("Вы добавлены в друзья ✓");
       else if(friendRequestSent) showToast("Заявка в друзья отправлена ✓");
@@ -6561,8 +6758,73 @@ function AppInner() {
     setMeasurementDraft(null);
     setProgressionDraft(null);
     setTemplateDraft(null);
+    clearKept();   // открытые экраны относились к прежнему профилю
     reloadDiaryOnly();
   };
+
+  // Упражнение переименовано на сервере — приводим в соответствие всё, что лежит на телефоне
+  const handleExerciseRenamed=(oldLc,newName,res)=>{
+    const fix=(list)=>list.map(x=>({...x,exercises:renameInExercises(x.exercises,oldLc,newName)}));
+    setWorkouts(fix);
+    setTemplates(fix);
+    if(res.pins) setProfiles(prev=>prev.map(p=>p.is_active?{...p,stats_pins:res.pins}:p));
+    const fixDraft=(d)=>d&&d.exercises?{...d,exercises:renameInExercises(d.exercises,oldLc,newName)}:d;
+    setWorkoutDraft(fixDraft);
+    setTemplateDraft(fixDraft);
+    ["workout","template"].forEach(t=>{ const d=loadDraftFromStorage(t); if(d) saveDraftToStorage(t,fixDraft(d)); });
+    try{
+      setOutbox(getOutbox().map(i=>String(i.pid)!==String(draftProfileId)?i:
+        {...i,payload:{...i.payload,exercises:renameInExercises(i.payload.exercises,oldLc,newName)},draft:fixDraft(i.draft)}));
+    }catch(e){}
+  };
+
+  // Досылка тренировок, сохранённых без связи
+  const flushingRef=useRef(false);
+  const flushOutbox=async()=>{
+    if(flushingRef.current) return;
+    flushingRef.current=true;
+    try{
+      for(const {clientId} of getOutbox().filter(i=>!i.error)){
+        const item=getOutbox().find(i=>i.clientId===clientId);
+        if(!item) continue;
+        sendingIds.add(clientId); emitOutbox();
+        try{
+          const res=await api.saveWorkout(item.payload);
+          dropFromOutbox(clientId);
+          if(String(draftProfileId)===String(item.pid)){
+            const saved={...stripSendFields(item.payload),id:res.id};
+            setWorkouts(p=>p.some(x=>x.id===res.id)?p.map(x=>x.id===res.id?saved:x):[...p,saved]);
+            if(item.payload.id===-1) logProgressFor(progressions,setProgressions,res.id,saved.exercises);
+          }
+          showToast("Тренировка отправлена ✓");
+        }catch(e){
+          if(isConnectionError(e)) break;
+          setOutbox(getOutbox().map(i=>i.clientId===clientId?{...i,error:e.status}:i));
+        }finally{
+          sendingIds.delete(clientId); emitOutbox();
+        }
+      }
+    }finally{ flushingRef.current=false; }
+  };
+  const flushOutboxRef=useRef(flushOutbox); flushOutboxRef.current=flushOutbox;
+  const waiting=outbox.filter(i=>!i.error).length;
+  useEffect(()=>{
+    if(loading||!waiting) return;
+    const go=()=>{ if(document.visibilityState!=="hidden") flushOutboxRef.current(); };
+    go();
+    const t=setInterval(go,15000);
+    window.addEventListener("online",go);
+    document.addEventListener("visibilitychange",go);
+    return ()=>{ clearInterval(t); window.removeEventListener("online",go); document.removeEventListener("visibilitychange",go); };
+  },[loading,waiting]);
+
+  // Состав друзей поменялся — сохранённые лента и профили друзей устарели
+  const friendIds=friends.map(f=>f.id).join(",");
+  const friendIdsRef=useRef(friendIds);
+  if(friendIdsRef.current!==friendIds){
+    friendIdsRef.current=friendIds;
+    [...kept.keys()].filter(k=>k==="feed"||k.startsWith("friend:")).forEach(k=>kept.delete(k));
+  }
 
   if(loading) return(
     <>
@@ -6632,7 +6894,7 @@ function AppInner() {
           <button className={`tab tab-gear${tab===5?" active":""}`} aria-label="Настройки" title="Настройки" onClick={()=>{ if(tab===5) window.scrollTo({top:0,behavior:"smooth"}); else setTab(5); }}><IconGear/></button>
         </div>
         {tab===0&&<WorkoutsTab workouts={workouts} setWorkouts={setWorkouts} toast={showToast} workoutDraft={workoutDraft} setWorkoutDraft={setWorkoutDraft} progressions={progressions} onProgressionsChange={setProgressions} templates={templates} setTemplates={setTemplates} templateDraft={templateDraft} setTemplateDraft={setTemplateDraft} isPremium={isPremium} premiumChecked={premiumChecked} reloadProgressions={reloadProgressions} progressionDraft={progressionDraft} setProgressionDraft={setProgressionDraft}/>}
-        {tab===1&&<ExercisesTab workouts={workouts} setWorkouts={setWorkouts} toast={showToast}/>}
+        {tab===1&&<ExercisesTab workouts={workouts} toast={showToast} onRenamed={handleExerciseRenamed}/>}
         {tab===2&&<CommunityTab friends={friends} setFriends={setFriends} toast={showToast} badge={communityBadge} onBadgeChange={setCommunityBadge} reloadBadge={reloadCommunityBadge}/>}
         {tab===3&&<MeasurementsTab measurements={measurements} setMeasurements={setMeasurements} weighIns={weighIns} setWeighIns={setWeighIns} layoutTiles={layoutTiles} setLayoutTiles={setLayoutTiles} customFields={customFields} setCustomFields={setCustomFields} toast={showToast} measurementDraft={measurementDraft} setMeasurementDraft={setMeasurementDraft}/>}
         {tab===4&&<ProfileTab profiles={profiles} workouts={workouts} setProfiles={setProfiles} onProfileSwitch={handleProfileSwitch} toast={showToast} activeDraftLabels={activeDraftLabels}/>}
@@ -6702,6 +6964,37 @@ function AppInner() {
 
 // Корневой компонент: диалоги живут снаружи основного экрана, поэтому не пропадают,
 // когда он на время показывает «Загрузка…» (например, при переключении профиля).
+// Если что-то упало при отрисовке — вместо пустого экрана даём выход.
+// Черновики не удаляются, а откладываются в сторону (префикс broken_); неотправленное не трогаем.
+class CrashGuard extends Component {
+  constructor(props) { super(props); this.state = { failed: false }; }
+  static getDerivedStateFromError() { return { failed: true }; }
+  resetAndReload = () => {
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (!k.startsWith("gym_diary_draft_")) continue;
+        localStorage.setItem("broken_" + k, localStorage.getItem(k));
+        localStorage.removeItem(k);
+      }
+    } catch(e) {}
+    let done = false;
+    const go = () => { if (!done) { done = true; window.location.reload(); } };
+    try { const req = indexedDB.deleteDatabase("gym-cache"); req.onsuccess = req.onerror = req.onblocked = go; } catch(e) {}
+    setTimeout(go, 800);
+  };
+  render() {
+    if (!this.state.failed) return this.props.children;
+    const btn = { display:"block", width:"100%", maxWidth:280, margin:"12px auto 0", padding:14, fontSize:15, border:"1px solid #444", cursor:"pointer" };
+    return (
+      <div style={{ minHeight:"100vh", background:"#0A0A0A", color:"#eee", padding:"80px 20px", textAlign:"center", fontFamily:"system-ui, sans-serif" }}>
+        <div>Что-то пошло не так. Данные на сервере целы.</div>
+        <button style={{ ...btn, background:"#eee", color:"#0A0A0A" }} onClick={()=>window.location.reload()}>Перезагрузить</button>
+        <button style={{ ...btn, background:"transparent", color:"#eee" }} onClick={this.resetAndReload}>Открыть без черновиков</button>
+      </div>
+    );
+  }
+}
+
 export default function App() {
-  return (<><AppInner /><DialogHost /></>);
+  return (<><CrashGuard><AppInner /></CrashGuard><DialogHost /></>);
 }
