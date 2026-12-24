@@ -1708,6 +1708,18 @@ function ExerciseHistorySheet({ name, history, note, onClose }) {
   );
 }
 
+// У каждого упражнения в форме должен быть свой id: по нему идут все правки и отрисовка.
+// В части сохранённых тренировок id повторяется — тогда правка одного меняла бы оба.
+function uniqueExerciseIds(list) {
+  const seen = new Set();
+  return list.map(e => {
+    let id = e.id;
+    if (id == null || seen.has(String(id))) id = Date.now() + Math.random();
+    seen.add(String(id));
+    return id === e.id ? e : { ...e, id };
+  });
+}
+
 function WorkoutSheet({ workouts, initial, draft, onSave, onQueue, onClose, onMinimize, progressions = [], templates = [] }) {
   const isEdit = !!initial;
   // trueDefaultName — исходное сгенерированное имя ("Тренировка N" / имя при
@@ -1719,9 +1731,9 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onQueue, onClose, onMi
   const [name, setName] = useState(defName);
   const [date, setDate] = useState(draft?.date ?? (isEdit ? initial.date : today()));
   const [exercises, setExercises] = useState(() => {
-    if (draft?.exercises) return draft.exercises;
+    if (draft?.exercises) return uniqueExerciseIds(draft.exercises);
     if (isEdit && initial.exercises.length > 0) {
-      return initial.exercises.map(e=>({...e,id:e.id??Date.now()+Math.random(),sets:e.sets.map(s=>({...s}))}));
+      return uniqueExerciseIds(initial.exercises).map(e=>({...e,sets:e.sets.map(s=>({...s}))}));
     }
     return [newEx()];
   });
@@ -2653,7 +2665,7 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
       {detail.exercises.length===0
         ?<div className="empty"><div className="empty-icon">📋</div>Упражнения не записаны</div>
         :detail.exercises.map((ex,i)=>(
-          <div key={ex.id||i} className="w-ex">
+          <div key={i} className="w-ex">
             <div className="w-ex-name" style={{display:"flex",justifyContent:"space-between",gap:10}}><span>{ex.name||`Упражнение ${i+1}`}</span>{ex.dur_sec>0&&<span className="ex-dur">{fmtDur(ex.dur_sec)}</span>}</div>
             <div className="w-sets">
               {ex.sets.map((s,si)=>(
