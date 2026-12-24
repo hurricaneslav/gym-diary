@@ -6811,6 +6811,9 @@ function AppInner() {
           showToast("Тренировка отправлена ✓");
         }catch(e){
           if(isConnectionError(e)) break;
+          // сбой на сервере или устаревший вход — не вина тренировки: оставляем в очереди
+          // и идём к следующей, повторим позже
+          if(e.status>=500 || e.status===401) continue;
           setOutbox(getOutbox().map(i=>i.clientId===clientId?{...i,error:e.status}:i));
         }finally{
           sendingIds.delete(clientId); emitOutbox();
