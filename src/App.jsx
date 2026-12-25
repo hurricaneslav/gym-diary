@@ -535,6 +535,7 @@ html.kb-on .app-frame:has(.overlay){animation:kbHideBack 0s linear .24s forwards
 html.kb-on .app-frame .overlay,html.kb-on .app-frame .toast,html.kb-on .app-frame .undo-bar,html.kb-on .app-frame .kbd-dismiss-btn{visibility:visible}
 html.kb-on .kbd-dismiss-btn{animation:kbBtnIn .15s ease .25s both}
 html.kb-on .sheet.sheet-full{max-height:var(--app-h,100%)}
+html.kb-on.kb-lock .app-frame{height:0;min-height:0;overflow:hidden}
 @keyframes kbHideBack{to{visibility:hidden}}
 @keyframes kbBtnIn{from{opacity:0}to{opacity:1}}
 .hist-note{font-size:13px;color:#9A9A9A;line-height:1.55;font-style:italic;border-left:2px solid #333;padding:2px 0 2px 10px;margin-bottom:20px;white-space:pre-wrap;overflow-wrap:break-word;word-break:break-word}
@@ -1532,8 +1533,34 @@ function useSmoothKeyboard() {
       }
     };
 
+    // Пока открыта шторка, странице под ней нечего прокручивать. По логу с iPhone именно эта
+    // прокрутка (iOS «показывает курсор») и давала прыжки: overflow:hidden на body её не держит,
+    // поэтому схлопываем саму страницу, а позицию списка запоминаем и возвращаем.
+    let pageY = null, lockTimer = null;
+    const lock = () => {
+      clearTimeout(lockTimer); lockTimer = null;
+      if (pageY != null || !document.querySelector(".overlay")) return;
+      pageY = window.scrollY;
+      root.classList.add("kb-lock");
+      window.scrollTo(0, 0);
+    };
+    const unlock = () => {
+      clearTimeout(lockTimer); lockTimer = null;
+      if (pageY == null) return;
+      const y = pageY; pageY = null;
+      root.classList.remove("kb-lock");
+      window.scrollTo(0, y);
+    };
+    const onSheets = () => {
+      if (!document.querySelector(".overlay")) unlock();
+      else if (pageY == null && !lockTimer) lockTimer = setTimeout(lock, 240); // после выезда шторки
+    };
+    const sheets = new MutationObserver(onSheets);
+    const onPageScroll = () => { if (pageY != null && window.scrollY) window.scrollTo(0, 0); };
+
     const onFocusIn = e => {
       if (!isField(e.target)) return;
+      lock();
       clearTimeout(blurTimer);
       sheet?.removeEventListener("scroll", onShrink);
       field = e.target;
@@ -1612,12 +1639,15 @@ function useSmoothKeyboard() {
       [document, "touchstart", onTouchStart, { passive: true }], [document, "touchend", onTouchEnd, { passive: false }],
       [document, "touchmove", onTouchMove, { passive: true }],
       [document, "scroll", onScroll, { capture: true, passive: true }],
-      [window, "resize", onResize],
+      [window, "resize", onResize], [window, "scroll", onPageScroll],
     ];
     if (vv) listeners.push([vv, "resize", onResize]);
     listeners.forEach(([t, n, f, o]) => t.addEventListener(n, f, o));
     tg?.onEvent?.("viewportChanged", onResize);
+    sheets.observe(document.body, { childList: true, subtree: true });
+    onSheets();
     return () => {
+      sheets.disconnect(); unlock();
       listeners.forEach(([t, n, f, o]) => t.removeEventListener(n, f, o));
       tg?.offEvent?.("viewportChanged", onResize);
       sheet?.removeEventListener("scroll", onShrink);
