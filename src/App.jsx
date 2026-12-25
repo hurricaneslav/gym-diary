@@ -322,6 +322,10 @@ const normalizeDecimal = (raw) => {
   return v;
 };
 
+// Повторы и прочие целые числа. Поле просит ту же клавиатуру, что и «кг» (decimal): при смене
+// клавиатуры между соседними полями iOS дёргает весь экран. Запятую отсекаем здесь.
+const onlyDigits = (raw) => String(raw ?? "").replace(/[^0-9]/g, "");
+
 // Есть ли в черновике тренировки/замера реально внесённые данные (не просто
 // пустая заготовка) — используется при предупреждении о переключении профиля.
 // Учитываем не только внесённые подходы, но и вручную изменённое имя (сверяем
@@ -523,12 +527,14 @@ input[type=date].inp::-webkit-calendar-picker-indicator{filter:invert(.5)}
 .prev-body{flex:1;min-width:0}
 .prev-chev{flex-shrink:0;color:#555;display:flex;align-items:center;margin-top:1px}
 .hist-overlay{z-index:70}
+.sheet.sheet-full{height:100%;max-height:100%;border-top:none}
 html.kb-on .overlay{bottom:auto;height:var(--app-h,100%)}
 html.kb-on .sheet{max-height:calc(var(--app-h,100dvh) * .92);padding-bottom:calc(40px + var(--kb,0px))}
 html.kb-on .sheet.kb-anim{transition:padding-bottom .25s ease-out}
-html.kb-on .app-frame:has(.overlay){animation:kbHideBack 0s linear .24s forwards}
+html.kb-on .app-frame:has(.overlay input:focus,.overlay textarea:focus){animation:kbHideBack 0s linear .24s forwards}
 html.kb-on .app-frame .overlay,html.kb-on .app-frame .toast,html.kb-on .app-frame .undo-bar,html.kb-on .app-frame .kbd-dismiss-btn{visibility:visible}
 html.kb-on .kbd-dismiss-btn{animation:kbBtnIn .15s ease .25s both}
+html.kb-on .sheet.sheet-full{max-height:var(--app-h,100%)}
 @keyframes kbHideBack{to{visibility:hidden}}
 @keyframes kbBtnIn{from{opacity:0}to{opacity:1}}
 .hist-note{font-size:13px;color:#9A9A9A;line-height:1.55;font-style:italic;border-left:2px solid #333;padding:2px 0 2px 10px;margin-bottom:20px;white-space:pre-wrap;overflow-wrap:break-word;word-break:break-word}
@@ -798,6 +804,9 @@ html.kb-on .kbd-dismiss-btn{animation:kbBtnIn .15s ease .25s both}
 .wk-timer .wk-note{color:#777;text-transform:uppercase;letter-spacing:.08em;font-size:10px}
 .wk-timer .wk-btn{margin-left:auto;background:none;border:1px solid #333;color:#AAA;width:34px;height:28px;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
 .wk-timer .wk-btn:active{background:#1A1A1A}
+.wk-timer .wk-acts{margin-left:auto;display:flex;gap:8px}
+.wk-timer .wk-min{background:none;border:1px solid #333;color:#AAA;width:34px;height:28px;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
+.wk-timer .wk-min:active{background:#1A1A1A}
 .dur-row{margin:20px 0 10px}
 .dur-main{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .dur-lbl{font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#777}
@@ -1009,7 +1018,18 @@ const IconPlay = () => <svg width="12" height="12" viewBox="0 0 12 12" fill="cur
 const IconClockSm = () => <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" aria-hidden="true"><circle cx="6" cy="6" r="5"/><path d="M6 3v3l2 1.2"/></svg>;
 
 // Тонкая полоска вверху формы (закреплена при прокрутке): общее время, отдых, пауза.
-function WorkoutTimerStrip({ timer, onPause, onResume }) {
+function WorkoutTimerStrip({ timer, onPause, onResume, onMinimize }) {
+  // Шапка формы уехала вверх — вместе с ней и «Свернуть», поэтому даём кнопку в самой полоске
+  const stripRef = useRef(null);
+  const [stuck, setStuck] = useState(false);
+  useEffect(() => {
+    const el = stripRef.current, sheet = el?.closest(".sheet");
+    if (!sheet) return;
+    const onScroll = () => setStuck(el.getBoundingClientRect().top - sheet.getBoundingClientRect().top <= 1);
+    onScroll();
+    sheet.addEventListener("scroll", onScroll, { passive: true });
+    return () => sheet.removeEventListener("scroll", onScroll);
+  }, []);
   const now = useNow(1000);
   const paused = timer.runStart == null;
   const rest = timerRest(timer, now);
@@ -1026,13 +1046,16 @@ function WorkoutTimerStrip({ timer, onPause, onResume }) {
     if (settingsState.restHaptic && document.visibilityState === "visible") buzz();
   }, [rest, goalSec, timer.restFrom]);
   return (
-    <div className={"wk-timer" + (paused ? " paused" : "")} data-testid="wk-timer">
+    <div ref={stripRef} className={"wk-timer" + (paused ? " paused" : "")} data-testid="wk-timer">
       <span className="wk-ic"><IconClockSm/></span>
       <span className="wk-t">{fmtClock(timerElapsed(timer, now))}</span>
       {paused ? <span className="wk-note">пауза</span> : (rest != null && <span className={"wk-rest" + (reached ? " done" : "")}>отдых {fmtClock(rest)}{goalSec > 0 && <span className="wk-goal"> / {fmtClock(goalSec * 1000)}</span>}</span>)}
-      <button className="wk-btn" onClick={paused ? onResume : onPause} title={paused ? "Продолжить" : "Пауза"} aria-label={paused ? "Продолжить" : "Пауза"}>
-        {paused ? <IconPlay/> : <IconPause/>}
-      </button>
+      <span className="wk-acts">
+        {stuck && onMinimize && <button className="wk-min" onClick={onMinimize} title="Свернуть" aria-label="Свернуть"><IconMinimize/></button>}
+        <button className="wk-btn" onClick={paused ? onResume : onPause} title={paused ? "Продолжить" : "Пауза"} aria-label={paused ? "Продолжить" : "Пауза"}>
+          {paused ? <IconPlay/> : <IconPause/>}
+        </button>
+      </span>
     </div>
   );
 }
@@ -1465,6 +1488,7 @@ function useSmoothKeyboard() {
     const tg = window.Telegram?.WebApp;
     const vv = window.visualViewport;
     let field = null, sheet = null, confirmed = false, lastBlur = 0, lastScroll = 0;
+    let dragged = false; // человек уже листает сам — не перехватываем прокрутку
     let width = window.innerWidth, start = null, blurTimer = null, saveTimer = null;
     const timers = new Set();
     const later = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); };
@@ -1481,7 +1505,7 @@ function useSmoothKeyboard() {
 
     // Подкрутить шторку так, чтобы поле оказалось над клавиатурой
     const reveal = () => {
-      if (!field || field !== document.activeElement || !sheet) return;
+      if (dragged || !field || field !== document.activeElement || !sheet) return;
       const r = field.getBoundingClientRect(), sr = sheet.getBoundingClientRect();
       const bottom = kbState.fullH - kbState.kb;
       const top = Math.max(sr.top, 0) + 64; // под закреплённой полоской таймера
@@ -1513,6 +1537,7 @@ function useSmoothKeyboard() {
       clearTimeout(blurTimer);
       sheet?.removeEventListener("scroll", onShrink);
       field = e.target;
+      dragged = false;
       sheet = field.closest(".sheet");
       // короткая шторка поднимается над клавиатурой плавно; высокой двигаться не нужно
       sheet.classList.toggle("kb-anim", sheet.clientHeight < kbState.fullH * 0.92 - 2);
@@ -1559,12 +1584,18 @@ function useSmoothKeyboard() {
       if (el === document.activeElement || el.disabled || el.readOnly) return; // второй тап ставит курсор как обычно
       const t = e.changedTouches[0];
       if (Math.hypot(t.clientX - from.x, t.clientY - from.y) > 10 || Date.now() - from.at > 500) return;
+      const cur = document.activeElement;
+      if (isField(cur) && kbNumeric(cur) !== kbNumeric(el)) return; // буквы ↔ цифры: пусть переключает iOS
       e.preventDefault();
       const prev = el.style.transform;
       el.style.transform = "translateY(-2000px)";
       el.focus({ preventScroll: true });
       try { el.setSelectionRange(el.value.length, el.value.length); } catch (err) {}
       requestAnimationFrame(() => { el.style.transform = prev; });
+    };
+    const onTouchMove = e => {
+      const t = e.touches[0];
+      if (!start || Math.hypot(t.clientX - start.x, t.clientY - start.y) > 10) dragged = true;
     };
     const onScroll = () => { lastScroll = Date.now(); };
 
@@ -1581,6 +1612,7 @@ function useSmoothKeyboard() {
     const listeners = [
       [document, "focusin", onFocusIn], [document, "focusout", onFocusOut],
       [document, "touchstart", onTouchStart, { passive: true }], [document, "touchend", onTouchEnd, { passive: false }],
+      [document, "touchmove", onTouchMove, { passive: true }],
       [document, "scroll", onScroll, { capture: true, passive: true }],
       [window, "resize", onResize],
     ];
@@ -2269,7 +2301,7 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onQueue, onClose, onMi
   return (
     <>
     <div className="overlay" onClick={e=>e.target===e.currentTarget&&handleMinimize()}>
-      <div className="sheet" ref={sheetRef}>
+      <div className={timer?"sheet sheet-full":"sheet"} ref={sheetRef}>
         <div className="handle"/>
         <div className="sheet-top-actions">
           <button className="sheet-minimize-btn" onClick={handleMinimize} title="Свернуть"><IconMinimize/>Свернуть</button>
@@ -2278,7 +2310,7 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onQueue, onClose, onMi
         <div className="sheet-title-row">
           <input className="sheet-title-inp" value={name} onChange={e=>setName(e.target.value)} placeholder={defName}/>
         </div>
-        {timer&&<WorkoutTimerStrip timer={timer} onPause={pauseTimer} onResume={resumeTimer}/>}
+        {timer&&<WorkoutTimerStrip timer={timer} onPause={pauseTimer} onResume={resumeTimer} onMinimize={handleMinimize}/>}
         <div className="field">
           <div className="lbl">Дата</div>
           <input type="date" className="inp" value={date} onChange={e=>setDate(e.target.value)}/>
@@ -2390,20 +2422,20 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onQueue, onClose, onMi
                           <span className="set-side L">Л</span>
                           <input style={cs} className={`set-inp sm${gh?.weightL?" ghost":""}`} type="text" inputMode="decimal" placeholder={gh?.weightL??"кг"} value={s.weightL} onChange={e=>upSet(ex.id,si,"weightL",normalizeDecimal(e.target.value))}/>
                           <span className="set-sep" style={cs}>×</span>
-                          <input style={cs} className={`set-inp sm${gh?.repsL?" ghost":""}`} type="number" inputMode="numeric" placeholder={gh?.repsL??"повт"} value={s.repsL} onChange={e=>upSet(ex.id,si,"repsL",e.target.value)}/>
+                          <input style={cs} className={`set-inp sm${gh?.repsL?" ghost":""}`} type="text" inputMode="decimal" placeholder={gh?.repsL??"повт"} value={s.repsL} onChange={e=>upSet(ex.id,si,"repsL",onlyDigits(e.target.value))}/>
                         </div>
                         <div className="set-bi-row">
                           <span className="set-side R">П</span>
                           <input style={cs} className={`set-inp sm${gh?.weightR?" ghost":""}`} type="text" inputMode="decimal" placeholder={gh?.weightR??"кг"} value={s.weightR} onChange={e=>upSet(ex.id,si,"weightR",normalizeDecimal(e.target.value))}/>
                           <span className="set-sep" style={cs}>×</span>
-                          <input style={cs} className={`set-inp sm${gh?.repsR?" ghost":""}`} type="number" inputMode="numeric" placeholder={gh?.repsR??"повт"} value={s.repsR} onChange={e=>upSet(ex.id,si,"repsR",e.target.value)}/>
+                          <input style={cs} className={`set-inp sm${gh?.repsR?" ghost":""}`} type="text" inputMode="decimal" placeholder={gh?.repsR??"повт"} value={s.repsR} onChange={e=>upSet(ex.id,si,"repsR",onlyDigits(e.target.value))}/>
                         </div>
                       </div>
                     ):(
                       <>
                         <input style={cs} className={`set-inp${gh?.weight?" ghost":""}`} type="text" inputMode="decimal" placeholder={gh?.weight??"кг"} value={s.weight} onChange={e=>upSet(ex.id,si,"weight",normalizeDecimal(e.target.value))}/>
                         <span className="set-sep" style={cs}>×</span>
-                        <input style={cs} className={`set-inp${gh?.reps?" ghost":""}`} type="number" inputMode="numeric" placeholder={gh?.reps??"повт"} value={s.reps} onChange={e=>upSet(ex.id,si,"reps",e.target.value)}/>
+                        <input style={cs} className={`set-inp${gh?.reps?" ghost":""}`} type="text" inputMode="decimal" placeholder={gh?.reps??"повт"} value={s.reps} onChange={e=>upSet(ex.id,si,"reps",onlyDigits(e.target.value))}/>
                       </>
                     )}
                     <button className={`btn-bi${s.bilateral?" active":""}`} onClick={()=>toggleBilateral(ex.id,si)} title="Унилатеральный режим"><IconBilateral/></button>
@@ -3318,7 +3350,7 @@ function ManualProgressionSheet({ workouts, draft, onSaved, onClose, onMinimize 
                 <span className="sess-idx" style={{paddingTop:8}}>{seti+1}</span>
                 <input className="set-inp" type="text" inputMode="decimal" placeholder="кг" value={s.weight} onChange={e=>upSet(si,seti,"weight",normalizeDecimal(e.target.value))}/>
                 <span className="set-sep">×</span>
-                <input className="set-inp" type="number" inputMode="numeric" placeholder="повт" value={s.reps} onChange={e=>upSet(si,seti,"reps",e.target.value)}/>
+                <input className="set-inp" type="text" inputMode="decimal" placeholder="повт" value={s.reps} onChange={e=>upSet(si,seti,"reps",onlyDigits(e.target.value))}/>
                 {sess.length>1&&<button className="del-btn" onClick={()=>remSet(si,seti)}><IconTrash/></button>}
               </div>
             ))}
@@ -3485,11 +3517,11 @@ function CalculatedProgressionWizard({ workouts, draft, onSaved, onClose, onMini
             <div className="m-grid field">
               <div>
                 <div className="lbl">Повторов от</div>
-                <input className="inp" type="number" inputMode="numeric" value={repLow} onChange={e=>setRepLow(e.target.value)}/>
+                <input className="inp" type="text" inputMode="decimal" value={repLow} onChange={e=>setRepLow(onlyDigits(e.target.value))}/>
               </div>
               <div>
                 <div className="lbl">Повторов до</div>
-                <input className="inp" type="number" inputMode="numeric" value={repHigh} onChange={e=>setRepHigh(e.target.value)}/>
+                <input className="inp" type="text" inputMode="decimal" value={repHigh} onChange={e=>setRepHigh(onlyDigits(e.target.value))}/>
               </div>
             </div>
             <div className="card-sub" style={{margin:"0 0 14px"}}>Диапазон подставлен по умолчанию — можно поправить.</div>
@@ -3512,7 +3544,7 @@ function CalculatedProgressionWizard({ workouts, draft, onSaved, onClose, onMini
         {step===5 && (
           <div className="field">
             <div className="lbl">Рабочих подходов</div>
-            <input className="inp" type="number" inputMode="numeric" value={setsCount} onChange={e=>setSetsCount(e.target.value)}/>
+            <input className="inp" type="text" inputMode="decimal" value={setsCount} onChange={e=>setSetsCount(onlyDigits(e.target.value))}/>
             <div style={{marginTop:14}}>
               <button className={`mini-btn${unilateral?"":" ghost"}`} onClick={()=>{setUnilateral(v=>!v); setAmrapEveryWeeks(null);}}>
                 {unilateral?"✓ ":""}Унилатеральное упражнение (раздельно по сторонам)
@@ -3581,11 +3613,11 @@ function CalculatedProgressionWizard({ workouts, draft, onSaved, onClose, onMini
                 </div>
                 <div>
                   <div className="lbl">Повторы (почти до отказа)</div>
-                  <input className="inp" type="number" inputMode="numeric" value={testReps} onChange={e=>setTestReps(e.target.value)}/>
+                  <input className="inp" type="text" inputMode="decimal" value={testReps} onChange={e=>setTestReps(onlyDigits(e.target.value))}/>
                 </div>
                 <div style={{gridColumn:"1 / -1"}}>
                   <div className="lbl">RIR — сколько ещё оставалось в запасе</div>
-                  <input className="inp" type="number" inputMode="numeric" value={testRir} onChange={e=>setTestRir(e.target.value)}/>
+                  <input className="inp" type="text" inputMode="decimal" value={testRir} onChange={e=>setTestRir(onlyDigits(e.target.value))}/>
                 </div>
                 <div style={{gridColumn:"1 / -1"}}>
                   <button className="mini-btn" onClick={applyTestSuggestion}>Рассчитать стартовый вес</button>
@@ -3599,7 +3631,7 @@ function CalculatedProgressionWizard({ workouts, draft, onSaved, onClose, onMini
               </div>
               <div>
                 <div className="lbl">Повторы</div>
-                <input className="inp" type="number" inputMode="numeric" value={startReps} onChange={e=>setStartReps(e.target.value)}/>
+                <input className="inp" type="text" inputMode="decimal" value={startReps} onChange={e=>setStartReps(onlyDigits(e.target.value))}/>
               </div>
             </div>
           </div>
@@ -3617,7 +3649,7 @@ function CalculatedProgressionWizard({ workouts, draft, onSaved, onClose, onMini
           <div className="field">
             <div className="lbl">Длительность цикла, недель</div>
             <ChoiceGrid value={Number(weeks)} onChange={v=>setWeeks(String(v))} options={WEEKS_PRESETS.map(v=>({value:v,label:String(v)}))}/>
-            <input className="inp" type="number" inputMode="numeric" placeholder="или своё значение" value={weeks} onChange={e=>setWeeks(e.target.value)}/>
+            <input className="inp" type="text" inputMode="decimal" placeholder="или своё значение" value={weeks} onChange={e=>setWeeks(onlyDigits(e.target.value))}/>
           </div>
         )}
 
@@ -3813,7 +3845,7 @@ function ProgressionDetail({ id, onBack, onChanged, toast }) {
           <div style={{marginBottom:8}}>Новая стартовая точка — если переоценили силы или возвращаетесь после перерыва.</div>
           <div className="m-grid">
             <div><div className="lbl">Вес, кг</div><input className="inp" type="text" inputMode="decimal" value={resetWeight} onChange={e=>setResetWeight(normalizeDecimal(e.target.value))}/></div>
-            <div><div className="lbl">Повторы</div><input className="inp" type="number" inputMode="numeric" value={resetReps} onChange={e=>setResetReps(e.target.value)}/></div>
+            <div><div className="lbl">Повторы</div><input className="inp" type="text" inputMode="decimal" value={resetReps} onChange={e=>setResetReps(onlyDigits(e.target.value))}/></div>
           </div>
           <button className={`mini-btn${resetBeginner?"":" ghost"}`} style={{marginTop:8}} onClick={()=>setResetBeginner(v=>!v)}>
             {resetBeginner?"✓ ":""}Включить режим новичка (ускоренный набор повторов до первой неудачи)
@@ -3871,17 +3903,17 @@ function ProgressionDetail({ id, onBack, onChanged, toast }) {
                           <span style={{fontSize:11,color:"#888",width:14}}>Л</span>
                           <input className="set-inp" type="text" inputMode="decimal" placeholder="кг" value={d.weightL} onChange={e=>upLogDetail(di,"weightL",normalizeDecimal(e.target.value))}/>
                           <span className="set-sep">×</span>
-                          <input className="set-inp" type="number" inputMode="numeric" placeholder="повт" value={d.repsL} onChange={e=>upLogDetail(di,"repsL",e.target.value)}/>
+                          <input className="set-inp" type="text" inputMode="decimal" placeholder="повт" value={d.repsL} onChange={e=>upLogDetail(di,"repsL",onlyDigits(e.target.value))}/>
                           <span style={{fontSize:11,color:"#888",width:14,marginLeft:6}}>П</span>
                           <input className="set-inp" type="text" inputMode="decimal" placeholder="кг" value={d.weightR} onChange={e=>upLogDetail(di,"weightR",normalizeDecimal(e.target.value))}/>
                           <span className="set-sep">×</span>
-                          <input className="set-inp" type="number" inputMode="numeric" placeholder="повт" value={d.repsR} onChange={e=>upLogDetail(di,"repsR",e.target.value)}/>
+                          <input className="set-inp" type="text" inputMode="decimal" placeholder="повт" value={d.repsR} onChange={e=>upLogDetail(di,"repsR",onlyDigits(e.target.value))}/>
                         </>
                       ) : (
                         <>
                           <input className="set-inp" type="text" inputMode="decimal" placeholder="кг" value={d.weight} onChange={e=>upLogDetail(di,"weight",normalizeDecimal(e.target.value))}/>
                           <span className="set-sep">×</span>
-                          <input className="set-inp" type="number" inputMode="numeric" placeholder="повт" value={d.reps} onChange={e=>upLogDetail(di,"reps",e.target.value)}/>
+                          <input className="set-inp" type="text" inputMode="decimal" placeholder="повт" value={d.reps} onChange={e=>upLogDetail(di,"reps",onlyDigits(e.target.value))}/>
                         </>
                       )}
                       {logDetail.length>1&&<button className="del-btn" onClick={()=>remLogDetailRow(di)}><IconTrash/></button>}
@@ -3897,11 +3929,11 @@ function ProgressionDetail({ id, onBack, onChanged, toast }) {
                   </div>
                   <div className="field">
                     <div className="lbl">Повторы</div>
-                    <input className="inp" type="number" inputMode="numeric" value={logForm.reps} onChange={e=>setLogForm(f=>({...f,reps:e.target.value}))}/>
+                    <input className="inp" type="text" inputMode="decimal" value={logForm.reps} onChange={e=>setLogForm(f=>({...f,reps:onlyDigits(e.target.value)}))}/>
                   </div>
                   <div className="field">
                     <div className="lbl">Подходы</div>
-                    <input className="inp" type="number" inputMode="numeric" value={logForm.sets} onChange={e=>setLogForm(f=>({...f,sets:e.target.value}))}/>
+                    <input className="inp" type="text" inputMode="decimal" value={logForm.sets} onChange={e=>setLogForm(f=>({...f,sets:onlyDigits(e.target.value)}))}/>
                   </div>
                 </div>
               )}
@@ -4089,11 +4121,11 @@ function EditProgressionSheet({ data, onSaved, onClose }) {
         <div className="m-grid field">
           <div>
             <div className="lbl">Повторов от</div>
-            <input className="inp" type="number" inputMode="numeric" value={repLow} onChange={e=>setRepLow(e.target.value)}/>
+            <input className="inp" type="text" inputMode="decimal" value={repLow} onChange={e=>setRepLow(onlyDigits(e.target.value))}/>
           </div>
           <div>
             <div className="lbl">Повторов до</div>
-            <input className="inp" type="number" inputMode="numeric" value={repHigh} onChange={e=>setRepHigh(e.target.value)}/>
+            <input className="inp" type="text" inputMode="decimal" value={repHigh} onChange={e=>setRepHigh(onlyDigits(e.target.value))}/>
           </div>
         </div>
         {isVarying && (
@@ -4104,7 +4136,7 @@ function EditProgressionSheet({ data, onSaved, onClose }) {
         )}
         <div className="field">
           <div className="lbl">Рабочих подходов</div>
-          <input className="inp" type="number" inputMode="numeric" value={setsCount} onChange={e=>setSetsCount(e.target.value)}/>
+          <input className="inp" type="text" inputMode="decimal" value={setsCount} onChange={e=>setSetsCount(onlyDigits(e.target.value))}/>
         </div>
         <div className="field">
           <div className="lbl">Шаг прибавки веса, кг</div>
