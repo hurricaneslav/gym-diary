@@ -16,11 +16,11 @@ const today = () => { const d = new Date(); return new Date(d.getTime() - d.getT
 // ── Настройки приложения (хранятся на этом устройстве, применяются сразу) ──────
 // <settings-core>
 const SETTINGS_KEY = "gym_settings_v1";
-const SETTINGS_DEFAULTS = { swipeTabs: true, swipeBack: true, animation: true, dateFormat: "dmy", gapHours: 2, restGoal: 0, restHaptic: true, suggest: false, suggestRepeats: "auto", kbSmooth: true };
+const SETTINGS_DEFAULTS = { swipeTabs: true, swipeBack: true, animation: true, dateFormat: "dmy", gapHours: 2, restGoal: 0, restHaptic: true, suggest: false, suggestRepeats: "auto", kbSmooth: true, kbLog: false };
 const SETTINGS_ALLOWED = {
   swipeTabs: [true, false], swipeBack: [true, false], animation: [true, false], restHaptic: [true, false],
   dateFormat: ["dmy", "mdy", "ymd"], gapHours: [1, 2, 3, 4], restGoal: [0, 60, 90, 120, 180],
-  suggest: [true, false], suggestRepeats: ["auto", 0, 1], kbSmooth: [true, false],
+  suggest: [true, false], suggestRepeats: ["auto", 0, 1], kbSmooth: [true, false], kbLog: [true, false],
 };
 const loadSettings = () => {
   let raw = {};
@@ -531,7 +531,7 @@ input[type=date].inp::-webkit-calendar-picker-indicator{filter:invert(.5)}
 html.kb-on .overlay{bottom:auto;height:var(--app-h,100%)}
 html.kb-on .sheet{max-height:calc(var(--app-h,100dvh) * .92);padding-bottom:calc(40px + var(--kb,0px))}
 html.kb-on .sheet.kb-anim{transition:padding-bottom .25s ease-out}
-html.kb-on .app-frame:has(.overlay input:focus,.overlay textarea:focus){animation:kbHideBack 0s linear .24s forwards}
+html.kb-on .app-frame:has(.overlay){animation:kbHideBack 0s linear .24s forwards}
 html.kb-on .app-frame .overlay,html.kb-on .app-frame .toast,html.kb-on .app-frame .undo-bar,html.kb-on .app-frame .kbd-dismiss-btn{visibility:visible}
 html.kb-on .kbd-dismiss-btn{animation:kbBtnIn .15s ease .25s both}
 html.kb-on .sheet.sheet-full{max-height:var(--app-h,100%)}
@@ -1584,8 +1584,6 @@ function useSmoothKeyboard() {
       if (el === document.activeElement || el.disabled || el.readOnly) return; // второй тап ставит курсор как обычно
       const t = e.changedTouches[0];
       if (Math.hypot(t.clientX - from.x, t.clientY - from.y) > 10 || Date.now() - from.at > 500) return;
-      const cur = document.activeElement;
-      if (isField(cur) && kbNumeric(cur) !== kbNumeric(el)) return; // буквы ↔ цифры: пусть переключает iOS
       e.preventDefault();
       const prev = el.style.transform;
       el.style.transform = "translateY(-2000px)";
@@ -1629,6 +1627,80 @@ function useSmoothKeyboard() {
       root.style.removeProperty("--app-h"); root.style.removeProperty("--kb");
     };
   }, [kbSmooth]);
+}
+
+// ── Лог клавиатуры (по запросу, из настроек) ─────────────────────────────
+// Пока включён, пишет в память размеры окна и положение шторки кадр за кадром — только когда
+// что-то меняется. Введённые значения и названия не попадают: поле помечается его подсказкой.
+const KB_LOG_MAX = 900;
+const kbLogLines = [];
+function useKbRecorder() {
+  const { kbLog, kbSmooth } = useSettings();
+  useEffect(() => {
+    if (!kbLog) return;
+    const tg = window.Telegram?.WebApp, vv = window.visualViewport;
+    const t0 = performance.now();
+    let raf = 0, activeUntil = 0, last = "";
+    const n = v => v == null ? "-" : Math.round(v);
+    const name = el => !el || !el.tagName ? "-" : el.tagName === "BODY" ? "body"
+      : (el.placeholder || el.getAttribute("aria-label") || String(el.className).split(" ")[0] || el.tagName).slice(0, 18);
+    const state = () => {
+      const a = document.activeElement, sh = a?.closest?.(".sheet") || document.querySelector(".sheet");
+      const ov = sh?.closest(".overlay");
+      return `ih=${n(window.innerHeight)} vv=${n(vv?.height)} vvTop=${n(vv?.offsetTop)} pageTop=${n(vv?.pageTop)} winY=${n(window.scrollY)} tg=${n(tg?.viewportHeight)} ovTop=${n(ov?.getBoundingClientRect().top)} shTop=${n(sh?.getBoundingClientRect().top)} shScroll=${n(sh?.scrollTop)} shH=${n(sh?.scrollHeight)} fldTop=${isTextField(a) ? n(a.getBoundingClientRect().top) : "-"} kb=${n(kbState.kb)} f=${name(a)}`;
+    };
+    const push = line => {
+      kbLogLines.push(`${Math.round(performance.now() - t0)} ${line}`);
+      if (kbLogLines.length > KB_LOG_MAX) kbLogLines.shift();
+    };
+    const sample = () => { const st = state(); if (st !== last) { last = st; push(st); } };
+    const tick = () => { sample(); raf = performance.now() < activeUntil ? requestAnimationFrame(tick) : 0; };
+    const wake = () => { activeUntil = performance.now() + 1500; if (!raf) raf = requestAnimationFrame(tick); };
+    const onEvent = e => {
+      const isTouch = e.type.startsWith("touch");
+      if (!isTouch && !document.querySelector(".overlay")) return;
+      if (isTouch && !e.target.closest?.(".overlay")) return;
+      const y = e.changedTouches ? " y=" + Math.round(e.changedTouches[0].clientY) : "";
+      push(`* ${e.type} ${name(e.target)}${y}`);
+      wake();
+    };
+    kbLogLines.length = 0;
+    push(`# smooth=${kbSmooth} ${window.innerWidth}x${window.innerHeight} screen=${window.screen?.height} tg=${tg?.platform} ${tg?.version} ${navigator.userAgent.slice(0, 90)}`);
+    const listeners = [[document, "touchstart"], [document, "touchend"], [document, "focusin"], [document, "focusout"],
+      [window, "resize"], [window, "scroll"]];
+    if (vv) listeners.push([vv, "resize"], [vv, "scroll"]);
+    listeners.forEach(([t, ev]) => t.addEventListener(ev, onEvent, { passive: true }));
+    const onTg = () => { push("* tg viewportChanged"); wake(); };
+    tg?.onEvent?.("viewportChanged", onTg);
+    return () => {
+      listeners.forEach(([t, ev]) => t.removeEventListener(ev, onEvent));
+      tg?.offEvent?.("viewportChanged", onTg);
+      cancelAnimationFrame(raf);
+    };
+  }, [kbLog, kbSmooth]);
+}
+
+async function copyKbLog() {
+  const text = kbLogLines.join("\n");
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch (e) {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    let ok = false; try { ok = document.execCommand("copy"); } catch (err) {}
+    ta.remove(); return ok;
+  }
+}
+
+function KbLogRow() {
+  const s = useSettings();
+  const [msg, setMsg] = useState("");
+  const copy = async () => setMsg(await copyKbLog() ? `Скопировано строк: ${kbLogLines.length}` : "Не получилось скопировать");
+  return (
+    <>
+      <ToggleRow label="Лог клавиатуры" sub="Для поиска прыжков: включи, повтори проблему, вернись сюда и скопируй" checked={s.kbLog} onChange={v=>{ setMsg(""); setSetting("kbLog", v); }}/>
+      {s.kbLog&&<button className="btn ghost kb-log-copy" onClick={copy}>{msg||"Скопировать лог"}</button>}
+    </>
+  );
 }
 
 // Блокируем скролл body пока шторка открыта
@@ -6776,6 +6848,7 @@ function SettingsTab({toast}) {
       <div className="sec-lbl" style={{marginTop:28}}>Управление</div>
       <ToggleRow label="Свайп между вкладками" sub="Листание вкладок жестом влево и вправо" checked={s.swipeTabs} onChange={v=>setSetting("swipeTabs",v)}/>
       <ToggleRow label="Плавная клавиатура" sub="Форма не прыгает, когда открывается и закрывается клавиатура. Если что-то ведёт себя странно — выключи, будет как раньше" checked={s.kbSmooth} onChange={v=>setSetting("kbSmooth",v)}/>
+      <KbLogRow/>
       <ToggleRow label="Свайп «назад»" sub="Возврат из раздела жестом от левого края экрана" checked={s.swipeBack} onChange={v=>setSetting("swipeBack",v)}/>
 
       <div className="sec-lbl" style={{marginTop:28}}>Вид</div>
@@ -6815,6 +6888,7 @@ function AppInner() {
 
   useSwipeTabs(tab, setTab, 5);
   useSmoothKeyboard();
+  useKbRecorder();
   useTabScroll(tab);
   const outbox=useOutbox();
   const settings=useSettings();   // смена настроек перерисовывает всё приложение (даты, свайпы, таймер)
