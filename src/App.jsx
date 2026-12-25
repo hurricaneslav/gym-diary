@@ -16,11 +16,11 @@ const today = () => { const d = new Date(); return new Date(d.getTime() - d.getT
 // ── Настройки приложения (хранятся на этом устройстве, применяются сразу) ──────
 // <settings-core>
 const SETTINGS_KEY = "gym_settings_v1";
-const SETTINGS_DEFAULTS = { swipeTabs: true, swipeBack: true, animation: true, dateFormat: "dmy", gapHours: 2, restGoal: 0, restHaptic: true, suggest: false, suggestRepeats: "auto" };
+const SETTINGS_DEFAULTS = { swipeTabs: true, swipeBack: true, animation: true, dateFormat: "dmy", gapHours: 2, restGoal: 0, restHaptic: true, suggest: false, suggestRepeats: "auto", kbSmooth: true };
 const SETTINGS_ALLOWED = {
   swipeTabs: [true, false], swipeBack: [true, false], animation: [true, false], restHaptic: [true, false],
   dateFormat: ["dmy", "mdy", "ymd"], gapHours: [1, 2, 3, 4], restGoal: [0, 60, 90, 120, 180],
-  suggest: [true, false], suggestRepeats: ["auto", 0, 1],
+  suggest: [true, false], suggestRepeats: ["auto", 0, 1], kbSmooth: [true, false],
 };
 const loadSettings = () => {
   let raw = {};
@@ -523,6 +523,14 @@ input[type=date].inp::-webkit-calendar-picker-indicator{filter:invert(.5)}
 .prev-body{flex:1;min-width:0}
 .prev-chev{flex-shrink:0;color:#555;display:flex;align-items:center;margin-top:1px}
 .hist-overlay{z-index:70}
+html.kb-on .overlay{bottom:auto;height:var(--app-h,100%)}
+html.kb-on .sheet{max-height:calc(var(--app-h,100dvh) * .92);padding-bottom:calc(40px + var(--kb,0px))}
+html.kb-on .sheet.kb-anim{transition:padding-bottom .25s ease-out}
+html.kb-on .app-frame:has(.overlay){animation:kbHideBack 0s linear .24s forwards}
+html.kb-on .app-frame .overlay,html.kb-on .app-frame .toast,html.kb-on .app-frame .undo-bar,html.kb-on .app-frame .kbd-dismiss-btn{visibility:visible}
+html.kb-on .kbd-dismiss-btn{animation:kbBtnIn .15s ease .25s both}
+@keyframes kbHideBack{to{visibility:hidden}}
+@keyframes kbBtnIn{from{opacity:0}to{opacity:1}}
 .hist-note{font-size:13px;color:#9A9A9A;line-height:1.55;font-style:italic;border-left:2px solid #333;padding:2px 0 2px 10px;margin-bottom:20px;white-space:pre-wrap;overflow-wrap:break-word;word-break:break-word}
 .stats-hero{border:1px solid #282828;background:#111;padding:14px;margin-bottom:14px}
 .stats-hd{display:flex;justify-content:space-between;align-items:baseline;gap:10px;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#585858;font-weight:500;margin-bottom:10px}
@@ -1399,6 +1407,7 @@ function useKeyboardScroll(sheetRef) {
     if (!vv) return;
     let raf = null;
     const onResize = () => {
+      if (document.documentElement.classList.contains("kb-on")) return; // этим занимается useSmoothKeyboard
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         const sheet = sheetRef.current;
@@ -1417,6 +1426,177 @@ function useKeyboardScroll(sheetRef) {
     vv.addEventListener("resize", onResize);
     return () => { vv.removeEventListener("resize", onResize); if (raf) cancelAnimationFrame(raf); };
   }, [sheetRef]);
+}
+
+// ── Плавная клавиатура в шторках ─────────────────────────────────────────
+// Причины прыжков (по записи с iPhone): шторка была привязана к низу окна, а
+// окно под клавиатурой меняет высоту с опозданием — отсюда перекладывание при
+// открытии и просвет со списком тренировок при закрытии. Плюс iOS сама двигает
+// страницу, когда фокус получает поле в нижней половине экрана.
+// Поэтому: (1) оверлей держит полную высоту экрана и от клавиатуры не зависит;
+// (2) под клавиатуру добавляется только нижний отступ внутри шторки; (3) фокус
+// ставим сами, так что iOS нечего двигать; (4) страница под шторкой скрыта (CSS).
+// Выключается в Настройках — тогда всё работает по-старому.
+// <kb-core>
+const KB_MIN = 120; // меньше этого — не клавиатура (панели, мелкие изменения окна)
+const kbNumeric = el => !!el && (el.type === "number" || el.inputMode === "decimal" || el.inputMode === "numeric");
+const kbMeasure = (fullH, heights) => {
+  const h = heights.filter(x => x > 0);
+  if (!h.length || !fullH) return 0;
+  const kb = Math.round(fullH - Math.min(...h));
+  return kb >= KB_MIN && kb <= fullH * 0.7 ? kb : 0;
+};
+const kbGuess = (saved, fullH) => saved >= KB_MIN && saved <= fullH * 0.7 ? saved : Math.round(fullH * 0.44);
+// Сколько отступа сейчас занято прокруткой: если убрать больше, содержимое дёрнется
+const kbInUse = (scrollTop, clientH, scrollH, pad) =>
+  scrollTop <= 0 ? 0 : Math.max(0, Math.min(pad, Math.ceil(scrollTop + clientH - (scrollH - pad))));
+// </kb-core>
+const kbState = { on: false, kb: 0, fullH: 0 };
+const kbStore = {
+  get: k => { try { return Number(localStorage.getItem(k)) || 0; } catch (e) { return 0; } },
+  set: (k, v) => { try { localStorage.setItem(k, String(v)); } catch (e) {} },
+};
+
+function useSmoothKeyboard() {
+  const { kbSmooth } = useSettings();
+  useEffect(() => {
+    if (!kbSmooth || !window.matchMedia?.("(pointer: coarse)").matches) return; // только тач-экраны
+    const root = document.documentElement;
+    const tg = window.Telegram?.WebApp;
+    const vv = window.visualViewport;
+    let field = null, sheet = null, confirmed = false, lastBlur = 0, lastScroll = 0;
+    let width = window.innerWidth, start = null, blurTimer = null, saveTimer = null;
+    const timers = new Set();
+    const later = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); };
+
+    const setFull = h => { kbState.fullH = h; root.style.setProperty("--app-h", h + "px"); };
+    const setKb = px => {
+      kbState.kb = px;
+      root.style.setProperty("--kb", px + "px");
+      window.dispatchEvent(new Event("gym-kb"));
+    };
+    const isField = el => isTextField(el) && !["date", "time", "datetime-local", "month"].includes(el.type) && !!el.closest(".sheet");
+    const measure = () => kbMeasure(kbState.fullH, [window.innerHeight, tg?.viewportHeight, vv?.height]);
+    const storeKey = el => kbNumeric(el) ? "gym_kb_num" : "gym_kb_text";
+
+    // Подкрутить шторку так, чтобы поле оказалось над клавиатурой
+    const reveal = () => {
+      if (!field || field !== document.activeElement || !sheet) return;
+      const r = field.getBoundingClientRect(), sr = sheet.getBoundingClientRect();
+      const bottom = kbState.fullH - kbState.kb;
+      const top = Math.max(sr.top, 0) + 64; // под закреплённой полоской таймера
+      const margin = field.closest(".ex-name-wrap") ? 150 : 64; // под названием — подсказки
+      let d = r.bottom + margin - bottom;
+      d = d > 0 ? Math.min(d, r.top - top) : Math.min(0, r.top - top);
+      if (Math.abs(d) > 2) sheet.scrollBy({ top: d, behavior: "smooth" });
+    };
+
+    const onShrink = () => {
+      if (!sheet || field) return;
+      const used = kbInUse(sheet.scrollTop, sheet.clientHeight, sheet.scrollHeight, kbState.kb);
+      if (used < kbState.kb) setKb(used);
+      if (!used) sheet.removeEventListener("scroll", onShrink);
+    };
+    const release = () => {
+      field = null; confirmed = false; lastBlur = Date.now();
+      if (!sheet || !sheet.isConnected || !kbState.kb) { setKb(0); return; }
+      const used = kbInUse(sheet.scrollTop, sheet.clientHeight, sheet.scrollHeight, kbState.kb);
+      setKb(used);
+      if (used) { // доезжаем плавно, отступ убирается по мере прокрутки
+        sheet.addEventListener("scroll", onShrink, { passive: true });
+        sheet.scrollBy({ top: -used, behavior: "smooth" });
+      }
+    };
+
+    const onFocusIn = e => {
+      if (!isField(e.target)) return;
+      clearTimeout(blurTimer);
+      sheet?.removeEventListener("scroll", onShrink);
+      field = e.target;
+      sheet = field.closest(".sheet");
+      // короткая шторка поднимается над клавиатурой плавно; высокой двигаться не нужно
+      sheet.classList.toggle("kb-anim", sheet.clientHeight < kbState.fullH * 0.92 - 2);
+      const real = measure();
+      if (real) confirmed = true;
+      setKb(real || kbGuess(kbStore.get(storeKey(field)), kbState.fullH));
+      requestAnimationFrame(() => requestAnimationFrame(reveal));
+      later(reveal, 300);
+    };
+    const onFocusOut = e => {
+      if (e.target !== field) return;
+      clearTimeout(blurTimer);
+      blurTimer = setTimeout(() => { if (!isField(document.activeElement)) release(); }, 100);
+    };
+
+    const onResize = () => {
+      const h = window.innerHeight;
+      if (window.innerWidth !== width) { width = window.innerWidth; setFull(h); }
+      else if (h > kbState.fullH) setFull(h);
+      else if (h < kbState.fullH && !isTextField(document.activeElement) && Date.now() - lastBlur > 1000) setFull(h);
+      if (!field) return;
+      const real = measure();
+      if (real) {
+        confirmed = true;
+        if (real !== kbState.kb) { setKb(real); later(reveal, 30); }
+        clearTimeout(saveTimer);
+        const key = storeKey(field);
+        saveTimer = setTimeout(() => { const k = measure(); if (field && k) kbStore.set(key, k); }, 600);
+      } else if (confirmed) { // клавиатуру убрали системной кнопкой, фокус остался
+        later(() => { if (field && !measure()) release(); }, 400);
+      }
+    };
+
+    // Тап по полю: ставим фокус сами, на миг «показав» iOS поле наверху экрана
+    const onTouchStart = e => {
+      const t = e.touches[0];
+      start = e.touches.length === 1 && Date.now() - lastScroll > 120
+        ? { x: t.clientX, y: t.clientY, at: Date.now(), el: e.target } : null;
+    };
+    const onTouchEnd = e => {
+      const from = start; start = null;
+      const el = e.target;
+      if (!from || !e.cancelable || el !== from.el || !isField(el)) return;
+      if (el === document.activeElement || el.disabled || el.readOnly) return; // второй тап ставит курсор как обычно
+      const t = e.changedTouches[0];
+      if (Math.hypot(t.clientX - from.x, t.clientY - from.y) > 10 || Date.now() - from.at > 500) return;
+      e.preventDefault();
+      const prev = el.style.transform;
+      el.style.transform = "translateY(-2000px)";
+      el.focus({ preventScroll: true });
+      try { el.setSelectionRange(el.value.length, el.value.length); } catch (err) {}
+      requestAnimationFrame(() => { el.style.transform = prev; });
+    };
+    const onScroll = () => { lastScroll = Date.now(); };
+
+    kbState.on = true;
+    root.classList.add("kb-on");
+    setFull(window.innerHeight);
+    setKb(0);
+    // шторку могли закрыть вместе с полем — событие blur тогда не приходит
+    const watch = setInterval(() => {
+      if (kbState.kb && ((field && !field.isConnected) || (sheet && !sheet.isConnected))) {
+        field = null; sheet = null; confirmed = false; setKb(0);
+      }
+    }, 200);
+    const listeners = [
+      [document, "focusin", onFocusIn], [document, "focusout", onFocusOut],
+      [document, "touchstart", onTouchStart, { passive: true }], [document, "touchend", onTouchEnd, { passive: false }],
+      [document, "scroll", onScroll, { capture: true, passive: true }],
+      [window, "resize", onResize],
+    ];
+    if (vv) listeners.push([vv, "resize", onResize]);
+    listeners.forEach(([t, n, f, o]) => t.addEventListener(n, f, o));
+    tg?.onEvent?.("viewportChanged", onResize);
+    return () => {
+      listeners.forEach(([t, n, f, o]) => t.removeEventListener(n, f, o));
+      tg?.offEvent?.("viewportChanged", onResize);
+      sheet?.removeEventListener("scroll", onShrink);
+      clearInterval(watch); clearTimeout(blurTimer); clearTimeout(saveTimer); timers.forEach(clearTimeout);
+      kbState.on = false; kbState.kb = 0;
+      root.classList.remove("kb-on");
+      root.style.removeProperty("--app-h"); root.style.removeProperty("--kb");
+    };
+  }, [kbSmooth]);
 }
 
 // Блокируем скролл body пока шторка открыта
@@ -1625,6 +1805,11 @@ function isTextField(el) {
   if (el.tagName === "INPUT") return !KBD_SKIP_TYPES.includes((el.type||"text").toLowerCase());
   return false;
 }
+function kbButtonTop(vv, field) {
+  const bottom = kbState.on && kbState.kb && field?.closest(".sheet")
+    ? vv.offsetTop + kbState.fullH - kbState.kb : vv.offsetTop + vv.height;
+  return Math.max(8, Math.round(bottom - 52));
+}
 function KeyboardDismissButton() {
   const [visible, setVisible] = useState(false);
   const [top, setTop] = useState(null);
@@ -1635,7 +1820,7 @@ function KeyboardDismissButton() {
     const vv = window.visualViewport;
     // Позиция считается заново при любом сдвиге видимой области (iOS двигает её при появлении клавиатуры,
     // смене высоты контента, прокрутке) — иначе кнопка остаётся на старом месте и «пропадает» за краем экрана
-    const updatePos = () => { if (vv) setTop(Math.max(8, Math.round(vv.offsetTop + vv.height - 52))); };
+    const updatePos = () => { if (vv) setTop(kbButtonTop(vv, fieldRef.current)); };
     const onFocusIn = (e) => {
       if (!isTextField(e.target)) return;
       fieldRef.current = e.target;
@@ -1653,7 +1838,9 @@ function KeyboardDismissButton() {
     if (vv) { vv.addEventListener("resize", updatePos); vv.addEventListener("scroll", updatePos); }
     window.addEventListener("scroll", updatePos, true);
     window.addEventListener("orientationchange", updatePos);
+    window.addEventListener("gym-kb", updatePos);
     return () => {
+      window.removeEventListener("gym-kb", updatePos);
       document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("focusout", onFocusOut);
       if (vv) { vv.removeEventListener("resize", updatePos); vv.removeEventListener("scroll", updatePos); }
@@ -1668,7 +1855,7 @@ function KeyboardDismissButton() {
     if (!visible) return;
     const id = setInterval(() => {
       const vv = window.visualViewport;
-      if (vv) setTop(Math.max(8, Math.round(vv.offsetTop + vv.height - 52)));
+      if (vv) setTop(kbButtonTop(vv, fieldRef.current));
     }, 250);
     return () => clearInterval(id);
   }, [visible]);
@@ -1695,7 +1882,8 @@ function ExNameInput({ value, onChange, allExNames }) {
   useEffect(() => {
     const h = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
     document.addEventListener("mousedown", h);
-    return () => document.removeEventListener("mousedown", h);
+    document.addEventListener("focusin", h);
+    return () => { document.removeEventListener("mousedown", h); document.removeEventListener("focusin", h); };
   }, []);
   const highlight = (name) => {
     const idx = name.toLowerCase().indexOf(value.trim().toLowerCase());
@@ -6555,6 +6743,7 @@ function SettingsTab({toast}) {
 
       <div className="sec-lbl" style={{marginTop:28}}>Управление</div>
       <ToggleRow label="Свайп между вкладками" sub="Листание вкладок жестом влево и вправо" checked={s.swipeTabs} onChange={v=>setSetting("swipeTabs",v)}/>
+      <ToggleRow label="Плавная клавиатура" sub="Форма не прыгает, когда открывается и закрывается клавиатура. Если что-то ведёт себя странно — выключи, будет как раньше" checked={s.kbSmooth} onChange={v=>setSetting("kbSmooth",v)}/>
       <ToggleRow label="Свайп «назад»" sub="Возврат из раздела жестом от левого края экрана" checked={s.swipeBack} onChange={v=>setSetting("swipeBack",v)}/>
 
       <div className="sec-lbl" style={{marginTop:28}}>Вид</div>
@@ -6593,6 +6782,7 @@ function AppInner() {
   const [communityBadge,setCommunityBadge]=useState({unread_news:false, pending_requests:0});
 
   useSwipeTabs(tab, setTab, 5);
+  useSmoothKeyboard();
   useTabScroll(tab);
   const outbox=useOutbox();
   const settings=useSettings();   // смена настроек перерисовывает всё приложение (даты, свайпы, таймер)
