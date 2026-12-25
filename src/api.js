@@ -60,6 +60,7 @@ async function send(method, path, body, timeoutMs, attempt = 1, key = null) {
         },
         body: body ? JSON.stringify(body) : undefined,
         signal: ctrl?.signal,
+        keepalive: method === "DELETE",   // успеет уйти, даже если приложение сворачивают
       });
     } catch (networkErr) {
       // fetch сам бросает исключение при обрыве соединения/недоступности сервера
@@ -99,6 +100,9 @@ async function request(method, path, body, { timeout } = {}) {
 export const isConnectionError = (e) => !e?.status || [409, 502, 503, 504].includes(e.status);
 
 export const api = {
+  // Всё для открытия приложения одним запросом; have — отпечаток сохранённой истории
+  bootstrap: (have) => request("GET", `/bootstrap${have ? `?have=${encodeURIComponent(have)}` : ""}`),
+
   // ── Тренировки ──────────────────────────────────────────────────────────
   getWorkouts:      ()      => request("GET",    "/workouts"),
   saveWorkout:      (w)     => request("POST",   "/workouts", w, { timeout: SAVE_TIMEOUT_MS }),

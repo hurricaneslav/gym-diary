@@ -773,6 +773,8 @@ input[type=date].inp::-webkit-calendar-picker-indicator{filter:invert(.5)}
 .dlg-btns{display:flex;gap:10px}
 .dlg-btns .btn{margin-bottom:0;flex:1}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#222;border:1px solid #444;color:#CCC;font-size:13px;padding:10px 18px;z-index:200;white-space:nowrap;animation:fadeIn .2s ease}
+.undo-bar{position:fixed;left:12px;right:12px;max-width:366px;margin:0 auto;bottom:calc(20px + env(safe-area-inset-bottom, 0px));z-index:210;display:flex;align-items:center;justify-content:space-between;gap:12px;background:#1A1A1A;border:1px solid #555;color:#DDD;font-size:14px;padding:8px 8px 8px 16px;box-shadow:0 4px 20px rgba(0,0,0,.5)}
+.undo-bar button{background:#EEE;border:1px solid #EEE;color:#0A0A0A;font:600 13px inherit;font-family:inherit;padding:10px 16px;cursor:pointer}
 .kbd-dismiss-btn{position:fixed;right:13px;z-index:60;background:#1A1A1A;border:1px solid #3A3A3A;color:#DDD;font-size:12px;font-weight:600;padding:9px 13px;font-family:inherit;cursor:pointer;display:flex;align-items:center;gap:6px;box-shadow:0 2px 10px rgba(0,0,0,.5)}
 .kbd-dismiss-btn:active{border-color:#FFF;color:#FFF}
 @keyframes fadeIn{from{opacity:0;transform:translateX(-50%) translateY(8px)}to{opacity:1;transform:translateX(-50%) translateY(0)}}
@@ -1304,6 +1306,82 @@ function useOutbox() {
     return () => { outboxListeners.delete(f); };
   }, []);
   return getOutbox();
+}
+
+// ── Отмена удаления ──
+// Запись пропадает с экрана сразу, а запрос на сервер уходит через UNDO_MS. «Отменить»
+// возвращает её без единого запроса. Свернули приложение — удаление отправляется тут же;
+// убили до отправки — запись просто останется (в безопасную сторону).
+const UNDO_MS = 6000;
+const pendingDeletes = new Map(); // "вид:id" -> {label, send, restore, timer, sending, promise}
+const undoListeners = new Set();
+const emitUndo = () => undoListeners.forEach(f => f());
+function commitDelete(key) {
+  const p = pendingDeletes.get(key);
+  if (!p) return Promise.resolve();
+  if (p.sending) return p.promise;
+  clearTimeout(p.timer);
+  p.sending = true;
+  p.promise = p.send()
+    .then(() => { pendingDeletes.delete(key); })
+    .catch(() => {
+      pendingDeletes.delete(key);
+      p.restore();
+      notify("Не удалось удалить — нет связи с сервером. Запись вернулась на место.");
+    })
+    .finally(emitUndo);
+  emitUndo();
+  return p.promise;
+}
+const flushDeletes = () => Promise.all([...pendingDeletes.keys()].map(commitDelete));
+function undoDelete(key) {
+  const p = pendingDeletes.get(key);
+  if (!p || p.sending) return;
+  clearTimeout(p.timer);
+  pendingDeletes.delete(key);
+  p.restore();
+  emitUndo();
+}
+/** Убирает item из списка сразу и откладывает настоящее удаление. */
+function deleteWithUndo({ kind, item, list, setList, label, send }) {
+  const key = kind + ":" + item.id;
+  const at = list.findIndex(x => x.id === item.id);
+  setList(prev => prev.filter(x => x.id !== item.id));
+  const restore = () => setList(prev => {
+    if (prev.some(x => x.id === item.id)) return prev;
+    const next = [...prev];
+    next.splice(Math.max(0, Math.min(at, next.length)), 0, item);
+    return next;
+  });
+  pendingDeletes.set(key, { label, send, restore, sending: false, timer: setTimeout(() => commitDelete(key), UNDO_MS) });
+  emitUndo();
+}
+// Свежие данные с сервера не должны возвращать то, что ждёт удаления
+const withoutDeleted = (kind, list) => list.filter(x => !pendingDeletes.has(kind + ":" + x.id));
+
+function UndoBar({ raised }) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const f = () => setTick(t => t + 1);
+    undoListeners.add(f);
+    const onHide = () => { if (document.visibilityState === "hidden") flushDeletes(); };
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", flushDeletes);
+    return () => {
+      undoListeners.delete(f);
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", flushDeletes);
+    };
+  }, []);
+  const waiting = [...pendingDeletes].filter(([, p]) => !p.sending);
+  if (!waiting.length) return null;
+  const [key, p] = waiting[waiting.length - 1];
+  return (
+    <div className="undo-bar" style={raised ? { bottom: "calc(140px + env(safe-area-inset-bottom, 0px))" } : undefined}>
+      <span>{p.label}</span>
+      <button onClick={() => undoDelete(key)}>Отменить</button>
+    </div>
+  );
 }
 
 // Замена названия упражнения в любом списке упражнений (после переименования на сервере)
@@ -2404,10 +2482,9 @@ function TemplatesView({templates, setTemplates, workouts, toast, templateDraft,
   };
   const handleDelete=async(id)=>{
     if(!(await askConfirm("Удалить шаблон?")))return;
-    await api.deleteTemplate(id);
-    setTemplates(p=>p.filter(t=>t.id!==id));
+    const item=templates.find(t=>t.id===id);
     setDetailId(null);
-    toast("Удалено");
+    if(item) deleteWithUndo({kind:"template",item,list:templates,setList:setTemplates,label:"Шаблон удалён",send:()=>api.deleteTemplate(id)});
   };
 
   const handleMinimize=(draftData)=>{
@@ -2554,10 +2631,9 @@ function WorkoutsTab({workouts, setWorkouts, toast, workoutDraft, setWorkoutDraf
   };
   const handleDelete=async(id)=>{
     if(!(await askConfirm("Удалить тренировку?")))return;
-    await api.deleteWorkout(id);
-    setWorkouts(p=>p.filter(w=>w.id!==id));
+    const item=workouts.find(w=>w.id===id);
     setDetailId(null);
-    toast("Удалено");
+    if(item) deleteWithUndo({kind:"workout",item,list:workouts,setList:setWorkouts,label:"Тренировка удалена",send:()=>api.deleteWorkout(id)});
   };
   const startRename=(w)=>{setRenamingId(w.id);setRenameVal(w.name);};
   const commitRename=async(id)=>{
@@ -4652,13 +4728,14 @@ function MeasurementsTab({measurements,setMeasurements,weighIns,setWeighIns,layo
     return fields;
   };
   const handleSaveWeighIn=async(date,weight,replaceId=null)=>{
+    await flushDeletes();
     const saved=await api.saveWeighIn(date,weight,replaceId);
     setWeighIns(p=>[...p.filter(w=>w.id!==replaceId&&w.date!==saved.date),saved]);
     return saved;
   };
   const handleDeleteWeighIn=async(id)=>{
-    await api.deleteWeighIn(id);
-    setWeighIns(p=>p.filter(w=>w.id!==id));
+    const item=weighIns.find(w=>w.id===id);
+    if(item) deleteWithUndo({kind:"weighin",item,list:weighIns,setList:setWeighIns,label:"Взвешивание удалено",send:()=>api.deleteWeighIn(id)});
   };
 
   useEffect(()=>{
@@ -4706,10 +4783,9 @@ function MeasurementsTab({measurements,setMeasurements,weighIns,setWeighIns,layo
   };
   const handleDelete=async(id)=>{
     if(!(await askConfirm("Удалить замер?")))return;
-    await api.deleteMeasurement(id);
-    setMeasurements(p=>p.filter(m=>m.id!==id));
+    const item=measurements.find(m=>m.id===id);
     setDetailId(null);
-    toast("Удалено");
+    if(item) deleteWithUndo({kind:"measurement",item,list:measurements,setList:setMeasurements,label:"Замер удалён",send:()=>api.deleteMeasurement(id)});
   };
   const startRename=(m)=>{setRenamingId(m.id);setRenameVal(m.name);};
   const commitRename=async(id)=>{
@@ -6311,11 +6387,13 @@ function ProfileTab({profiles, workouts, setProfiles, onProfileSwitch, toast, ac
         // скачиваются) — самый надёжный способ отдать файл: попросить бота
         // прислать его документом прямо в чат. Сохранить/переслать документ из
         // чата Telegram умеет всегда и везде, без всяких версионных нюансов.
-        await api.exportToChat(profile.id);
+        await flushDeletes();
+      await api.exportToChat(profile.id);
         toast("Файл отправлен в чат с ботом ✓");
       }else{
         const fileName=`${(profile.name||"профиль").replace(/[\\/:*?"<>|]/g,"_")}.txt`;
-        const text=await api.exportProfile(profile.id);
+        await flushDeletes();
+      const text=await api.exportProfile(profile.id);
         const blob=new Blob([text],{type:"text/plain;charset=utf-8"});
         const url=URL.createObjectURL(blob);
         const a=document.createElement("a");
@@ -6333,6 +6411,7 @@ function ProfileTab({profiles, workouts, setProfiles, onProfileSwitch, toast, ac
   };
 
   const handleActivate=async(id)=>{
+    await flushDeletes();
     await api.activateProfile(id);
     setProfiles(prev=>prev.map(p=>({...p,is_active:p.id===id})));
     onProfileSwitch();
@@ -6349,7 +6428,8 @@ function ProfileTab({profiles, workouts, setProfiles, onProfileSwitch, toast, ac
     if(!(await askConfirm(msg)))return;
     try{
       const wasActive=wasActiveBefore;
-      await api.deleteProfile(id);
+      await flushDeletes();
+    await api.deleteProfile(id);
       clearProfileDrafts(id);
       setProfiles(prev=>prev.filter(p=>p.id!==id));
       setDetailId(null);
@@ -6361,6 +6441,7 @@ function ProfileTab({profiles, workouts, setProfiles, onProfileSwitch, toast, ac
   };
 
   const handleCreate=async(name)=>{
+    await flushDeletes();
     const res=await api.createProfile(name);
     setProfiles(prev=>[...prev,{id:res.id,name,is_main:false,is_active:false,show_workouts:true,show_exercises:true,show_comments:true,show_measurements:true}]);
     setShowCreate(false);
@@ -6568,19 +6649,53 @@ function AppInner() {
     return {data,stale:true};
   };
 
+  // Всё для открытия — одним запросом. revRef помнит отпечаток истории тренировок и тот
+  // самый массив, которому он соответствует: изменили массив — отпечаток больше не годится.
+  const revRef=useRef({rev:null,list:null});
+  const applySmall=(d)=>{
+    setCommunityBadge(d.badge);
+    setIsPremium(!!d.premium.is_premium);
+    if(d.premium.is_premium) setProgressions(d.progressions||[]);
+    setPremiumChecked(true);
+  };
+  const fetchEverything=async()=>{
+    const have=revRef.current.list?revRef.current.rev:null;
+    const known=revRef.current.list;
+    let d;
+    try{
+      d=await api.bootstrap(have);
+    }catch(e){
+      if(e.status!==404) throw e;
+      // сервер ещё старый (без /bootstrap) — по-прежнему по отдельности
+      const [w,m,p,f,tpl,wi,lay,cf,badge,premium]=await Promise.all([api.getWorkouts(), api.getMeasurements(), api.getProfiles(), api.getFriends(), api.getTemplates(),
+        api.getWeighIns().catch(()=>[]), api.getMeasureLayout().catch(()=>({tiles:[]})), api.getCustomFields().catch(()=>({fields:[]})),
+        api.getCommunityBadge().catch(()=>({unread_news:false,pending_requests:0})), api.getMyPremium().catch(()=>({is_premium:false}))]);
+      const progressions=premium.is_premium?await api.getProgressions().catch(()=>[]):[];
+      d={workouts:w,workouts_rev:null,measurements:m,profiles:p,friends:f,templates:tpl,weigh_ins:wi,measure_layout:lay,custom_fields:cf,badge,premium,progressions};
+    }
+    // workouts===null — история не менялась, берём свою
+    const all=d.workouts===null?known:[...d.workouts].reverse(); // сервер даёт DESC, нам нужен ASC
+    const list=withoutDeleted("workout",all);
+    revRef.current={rev:list.length===all.length?d.workouts_rev:null,list:list.length===all.length?all:list};
+    return {...d,workoutsAsc:revRef.current.list};
+  };
+  const applyDiary=(d)=>{
+    setWorkouts(d.workoutsAsc);
+    setMeasurements(withoutDeleted("measurement",[...d.measurements].reverse()));
+    setWeighIns(withoutDeleted("weighin",d.weigh_ins));
+    setLayoutTiles(d.measure_layout.tiles||[]);
+    setCustomFields(d.custom_fields.fields||[]);
+    setTemplates(withoutDeleted("template",d.templates)); // порядок как отдаёт сервер (новые сверху)
+    setProfiles(d.profiles);
+  };
+
   const reloadDiaryOnly=()=>{
     setLoading(true);
-    Promise.all([api.getWorkouts(), api.getMeasurements(), api.getTemplates(), api.getWeighIns().catch(()=>[]), api.getMeasureLayout().catch(()=>({tiles:[]})), api.getCustomFields().catch(()=>({fields:[]})), api.getProfiles()])
-      .then(([w,m,tpl,wi,lay,cf,plist])=>{
-        setProfiles(plist);
-        // Теперь активен другой профиль — показываем его собственные черновики (если есть).
-        restoreDrafts(activeProfileIdOf(plist), true);
-        setWorkouts([...w].reverse());
-        setMeasurements([...m].reverse());
-        setWeighIns(wi);
-        setLayoutTiles(lay.tiles||[]);
-        setCustomFields(cf.fields||[]);
-        setTemplates(tpl);
+    fetchEverything()
+      .then((d)=>{
+        applySmall(d);
+        applyDiary(d);
+        restoreDrafts(activeProfileIdOf(d.profiles), true);
         setLoading(false);
       })
       .catch(()=>{
@@ -6616,6 +6731,7 @@ function AppInner() {
         setWorkouts(d.workouts); setMeasurements(d.measurements||[]); setWeighIns(d.weighIns||[]);
         setLayoutTiles(d.layoutTiles||[]); setCustomFields(d.customFields||[]); setTemplates(d.templates||[]);
         setProfiles(d.profiles||[]); setFriends(d.friends||[]);
+        if(d.workoutsRev) revRef.current={rev:d.workoutsRev,list:d.workouts};
         setLoading(false);
         shownFromCache = true;
         restoreDrafts(activeProfileIdOf(d.profiles));
@@ -6663,18 +6779,12 @@ function AppInner() {
     try{
       // Взвешивания — второстепенные данные: если эндпоинта нет (бэкенд ещё не
       // обновлён) или он не ответил, приложение всё равно должно открыться.
-      const {data,stale} = await loadFresh(()=>Promise.all([api.getWorkouts(), api.getMeasurements(), api.getProfiles(), api.getFriends(), api.getTemplates(), api.getWeighIns().catch(()=>[]), api.getMeasureLayout().catch(()=>({tiles:[]})), api.getCustomFields().catch(()=>({fields:[]}))]));
-      const [w,m,p,f,tpl,wi,lay,cf] = data;
+      const {data,stale} = await loadFresh(fetchEverything);
+      applySmall(data);
       // всё ещё что-то меняется, а на экране уже есть данные — не затираем их
       if(!(stale && shownFromCache)){
-      setWorkouts([...w].reverse()); // сервер даёт DESC, нам нужен ASC для логики
-      setMeasurements([...m].reverse());
-      setWeighIns(wi);
-      setLayoutTiles(lay.tiles||[]);
-      setCustomFields(cf.fields||[]);
-      setTemplates(tpl); // шаблоны сортировкой по дате не завязаны — оставляем как отдаёт сервер (новые сверху)
-      setProfiles(p);
-      setFriends(f);
+        applyDiary(data);
+        setFriends(data.friends);
       }
       setLoading(false);
       if(justAddedFriend) showToast("Вы добавлены в друзья ✓");
@@ -6685,7 +6795,7 @@ function AppInner() {
       // восстановить (тем же плавающим блоком, что и при обычном сворачивании).
       // Тренировка и замер проверяются независимо — оба черновика могут
       // существовать одновременно.
-      restoreDrafts(activeProfileIdOf(p));
+      restoreDrafts(activeProfileIdOf(data.profiles));
     }catch(e){
       // Бэкенд на Railway может "просыпаться" несколько секунд после простоя —
       // api.js уже делает несколько попыток сам, это резервный случай на будущее.
@@ -6705,7 +6815,8 @@ function AppInner() {
   useEffect(()=>{
     if(loading||error) return;
     const t=setTimeout(()=>{
-      snapSet(snapKey(),{v:SNAP_VERSION,savedAt:Date.now(),data:{workouts,measurements,weighIns,layoutTiles,customFields,templates,profiles,friends}});
+      snapSet(snapKey(),{v:SNAP_VERSION,savedAt:Date.now(),data:{workouts,measurements,weighIns,layoutTiles,customFields,templates,profiles,friends,
+        workoutsRev: workouts===revRef.current.list ? revRef.current.rev : null}});
     },1500);
     return ()=>clearTimeout(t);
   },[loading,error,workouts,measurements,weighIns,layoutTiles,customFields,templates,profiles,friends]);
@@ -6737,7 +6848,6 @@ function AppInner() {
   // (например пользователь принял заявку и вернулся) — не требует опроса
   // по таймеру, так как оба события инициированы либо этим же, либо другим
   // пользователем и подтягиваются при следующем открытии вкладки.
-  useEffect(()=>{ reloadCommunityBadge(); },[]);
   useEffect(()=>{ if(tab===2) reloadCommunityBadge(); },[tab]);
 
   // Отдельный, ни на что не блокирующий эффект: у большинства пользователей
@@ -6745,15 +6855,8 @@ function AppInner() {
   // должен ни задерживать основную загрузку (workouts/measurements/profiles/
   // friends), ни ронять её при сбое. Тренировки/Упражнения/Замеры/Профиль
   // работают ровно как раньше независимо от результата этого запроса.
-  useEffect(()=>{
-    api.getMyPremium()
-      .then(r=>{
-        setIsPremium(!!r.is_premium);
-        if(r.is_premium) reloadProgressions();
-      })
-      .catch(()=>{})
-      .finally(()=>setPremiumChecked(true));
-  },[]);
+  // Если открыть не вышло вовсе — не держим премиум-раздел в вечном ожидании
+  useEffect(()=>{ if(!loading && error) setPremiumChecked(true); },[loading,error]);
 
   // После переключения активного профиля дневник меняется. Незавершённое НЕ теряется:
   // черновики старого профиля остаются в его собственных слотах (draftProfileId ещё
@@ -6971,6 +7074,7 @@ function AppInner() {
           </div>
         )}
         <Toast msg={toastMsg}/>
+      <UndoBar raised={!!(workoutDraft||measurementDraft||templateDraft||progressionDraft)}/>
         <KeyboardDismissButton/>
       </div>
     </>
