@@ -16,11 +16,11 @@ const today = () => { const d = new Date(); return new Date(d.getTime() - d.getT
 // ── Настройки приложения (хранятся на этом устройстве, применяются сразу) ──────
 // <settings-core>
 const SETTINGS_KEY = "gym_settings_v1";
-const SETTINGS_DEFAULTS = { swipeTabs: true, swipeBack: true, animation: true, dateFormat: "dmy", gapHours: 2, restGoal: 0, restHaptic: true, suggest: false, suggestRepeats: "auto", kbSmooth: true };
+const SETTINGS_DEFAULTS = { swipeTabs: true, swipeBack: true, animation: true, dateFormat: "dmy", gapHours: 2, restGoal: 0, restHaptic: true, suggest: false, suggestRepeats: "auto", kbSmooth: true, smooth: true };
 const SETTINGS_ALLOWED = {
   swipeTabs: [true, false], swipeBack: [true, false], animation: [true, false], restHaptic: [true, false],
   dateFormat: ["dmy", "mdy", "ymd"], gapHours: [1, 2, 3, 4], restGoal: [0, 60, 90, 120, 180],
-  suggest: [true, false], suggestRepeats: ["auto", 0, 1], kbSmooth: [true, false],
+  suggest: [true, false], suggestRepeats: ["auto", 0, 1], kbSmooth: [true, false], smooth: [true, false],
 };
 const loadSettings = () => {
   let raw = {};
@@ -836,6 +836,31 @@ html.kb-on.kb-lock .app-frame{height:0;min-height:0;overflow:hidden}
 .wk-timer .wk-goal{color:#555}
 html.no-anim .flex-fig *{animation:none!important}
 html.no-anim .flex-fig .ff-shine{opacity:0}
+/* Плавные переходы (настройка «Плавные переходы») */
+html.soft *{-webkit-tap-highlight-color:transparent}
+html.soft button,html.soft .card,html.soft .comm-block,html.soft .w-hero,html.soft .w-chart-card,html.soft .choice-btn{transition:background-color .28s ease,border-color .28s ease,color .28s ease,transform .2s ease,opacity .2s ease}
+html.soft .btn:active{background:#1C1C1C;color:#FFF;transform:scale(.985)}
+html.soft .btn.danger:active{background:rgba(255,68,68,.14);color:#FF4444}
+html.soft .w-actions button:active{background:#1C1C1C;color:#FFF;transform:scale(.985)}
+html.soft .card:active,html.soft .comm-block:active{transform:scale(.99)}
+html.soft .sheet-minimize-btn:active,html.soft .w-step:active,html.soft .ex-note-add:active,html.soft .back-btn:active,html.soft .edit-badge:active,html.soft .mini-btn:active,html.soft .search-btn:active,html.soft .kbd-dismiss-btn:active,html.soft .p-add:active{border-color:#888}
+html.soft .overlay{animation:ovlIn .32s ease}
+html.soft .sheet{animation:sheetIn .38s cubic-bezier(.32,.72,0,1)}
+html.soft.kb-on .app-frame:has(.overlay){animation-delay:.4s}
+html.soft .dlg-ov{animation:dlgIn .22s ease}
+html.soft .dlg{animation:dlgPop .26s cubic-bezier(.32,.72,0,1)}
+.ovl-ghost{position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:50;display:flex;flex-direction:column;justify-content:flex-end;max-width:390px;margin:0 auto;overflow:hidden;pointer-events:none;visibility:visible;animation:ovlOut .28s ease forwards}
+html.kb-on .ovl-ghost{bottom:auto;height:var(--app-h,100%)}
+.ovl-ghost.hist-overlay{z-index:70}
+.ovl-ghost *,.dlg-gh *{animation:none!important;transition:none!important}
+.ovl-ghost>.sheet{animation:sheetOut .28s cubic-bezier(.4,0,.6,1) forwards!important}
+.dlg-gh{position:fixed;inset:0;background:rgba(0,0,0,.8);z-index:300;display:flex;align-items:center;justify-content:center;padding:24px;pointer-events:none;visibility:visible;animation:ghostFade .18s ease forwards}
+@keyframes sheetIn{from{transform:translateY(100%)}to{transform:none}}
+@keyframes sheetOut{to{transform:translateY(100%)}}
+@keyframes ovlIn{from{background-color:rgba(0,0,0,0)}}
+@keyframes ovlOut{to{background-color:rgba(0,0,0,0)}}
+@keyframes dlgPop{from{transform:scale(.96);opacity:0}to{transform:none;opacity:1}}
+@keyframes ghostFade{to{opacity:0}}
 @media (max-width:360px){.tab{font-size:7.5px}}
 @media (max-width:330px){.tab{font-size:6.8px;letter-spacing:-0.05em}}
 .switch{position:relative;width:42px;height:24px;flex-shrink:0;background:#242424;border:1px solid #3A3A3A;cursor:pointer;transition:background .15s,border-color .15s;padding:0}
@@ -1507,6 +1532,8 @@ function useSmoothKeyboard() {
     // Подкрутить шторку так, чтобы поле оказалось над клавиатурой
     const reveal = () => {
       if (dragged || !field || field !== document.activeElement || !sheet) return;
+      // пока шторка выезжает, координаты поля ненастоящие
+      if (sheet.getAnimations?.().some(a => a.animationName === "sheetIn" && a.playState === "running")) { later(reveal, 80); return; }
       const r = field.getBoundingClientRect(), sr = sheet.getBoundingClientRect();
       const bottom = kbState.fullH - kbState.kb;
       const top = Math.max(sr.top, 0) + 64; // под закреплённой полоской таймера
@@ -1553,7 +1580,7 @@ function useSmoothKeyboard() {
     };
     const onSheets = () => {
       if (!document.querySelector(".overlay")) unlock();
-      else if (pageY == null && !lockTimer) lockTimer = setTimeout(lock, 240); // после выезда шторки
+      else if (pageY == null && !lockTimer) lockTimer = setTimeout(lock, root.classList.contains("soft") ? 400 : 240); // после выезда шторки
     };
     const sheets = new MutationObserver(onSheets);
     const onPageScroll = () => { if (pageY != null && window.scrollY) window.scrollTo(0, 0); };
@@ -1657,6 +1684,71 @@ function useSmoothKeyboard() {
       root.style.removeProperty("--app-h"); root.style.removeProperty("--kb");
     };
   }, [kbSmooth]);
+}
+
+// ── Плавные переходы ─────────────────────────────────────────────────────
+// Один наблюдатель на всё приложение, чтобы не переделывать каждую шторку и вкладку:
+// новые блоки мягко проявляются, а закрытые шторки и диалоги уезжают своей «копией»
+// (сам элемент React удаляет сразу, поэтому логика закрытия не меняется).
+const SOFT_BLOCKS = ".page,.ex-block,.set-row,.set-bi-row,.suggestions,.ex-note-edit,.feed-comments";
+function useSoftTransitions() {
+  const { smooth } = useSettings();
+  useEffect(() => {
+    if (!smooth) return;
+    const root = document.documentElement;
+    root.classList.add("soft");
+    const scrolled = new WeakMap(); // у удалённого элемента позицию прокрутки уже не прочитать
+    const onScroll = e => { if (e.target.classList?.contains("sheet")) scrolled.set(e.target, e.target.scrollTop); };
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+
+    const leave = node => {
+      const isSheet = node.classList.contains("overlay");
+      const ghost = node.cloneNode(true);
+      ghost.classList.remove(isSheet ? "overlay" : "dlg-ov");
+      ghost.classList.add(isSheet ? "ovl-ghost" : "dlg-gh");
+      ghost.setAttribute("aria-hidden", "true");
+      ghost.inert = true;
+      ghost.querySelectorAll("[id],[data-testid]").forEach(el => { el.removeAttribute("id"); el.removeAttribute("data-testid"); });
+      (document.querySelector(".app-frame") || document.body).appendChild(ghost);
+      const from = node.querySelector(".sheet"), to = ghost.querySelector(".sheet");
+      if (from && to) to.scrollTop = scrolled.get(from) || 0;
+      setTimeout(() => ghost.remove(), 300);
+    };
+    const appear = node => {
+      const parent = node.parentElement;
+      if (!parent || node.closest(".ovl-ghost,.dlg-gh")) return;
+      if (!node.matches(SOFT_BLOCKS) && !parent.matches(".page,.sheet")) return;
+      // сдвиг ломает позиционирование шторки внутри блока, поэтому там только прозрачность
+      const flat = node.matches(".page,.overlay") || node.querySelector(".overlay");
+      if (node.matches(".overlay")) return; // у шторки своя анимация
+      node.animate?.(flat ? [{ opacity: 0 }, { opacity: 1 }]
+        : [{ opacity: 0, transform: "translateY(6px)" }, { opacity: 1, transform: "none" }],
+        { duration: 260, easing: "cubic-bezier(.22,.61,.36,1)" });
+    };
+
+    const watcher = new MutationObserver(records => {
+      const added = new Set(), removed = new Set();
+      records.forEach(r => {
+        r.addedNodes.forEach(n => { if (n.nodeType === 1) added.add(n); });
+        r.removedNodes.forEach(n => { if (n.nodeType === 1) removed.add(n); });
+      });
+      const isLayer = n => n.classList.contains("overlay") || n.classList.contains("dlg-ov");
+      const replaced = [...added].some(n => n.isConnected && n.classList.contains("overlay"));
+      removed.forEach(n => { if (!added.has(n) && !n.isConnected && isLayer(n) && !(replaced && n.classList.contains("overlay"))) leave(n); });
+      added.forEach(n => {
+        if (removed.has(n) || !n.isConnected) return; // переставили местами — не мигаем
+        for (let p = n.parentElement; p; p = p.parentElement) if (added.has(p)) return;
+        appear(n);
+      });
+    });
+    watcher.observe(document.body, { childList: true, subtree: true });
+    return () => {
+      watcher.disconnect();
+      document.removeEventListener("scroll", onScroll, { capture: true });
+      document.querySelectorAll(".ovl-ghost,.dlg-gh").forEach(n => n.remove());
+      root.classList.remove("soft");
+    };
+  }, [smooth]);
 }
 
 // Блокируем скролл body пока шторка открыта
@@ -6807,6 +6899,7 @@ function SettingsTab({toast}) {
       <ToggleRow label="Свайп «назад»" sub="Возврат из раздела жестом от левого края экрана" checked={s.swipeBack} onChange={v=>setSetting("swipeBack",v)}/>
 
       <div className="sec-lbl" style={{marginTop:28}}>Вид</div>
+      <ToggleRow label="Плавные переходы" sub="Шторки выезжают и уезжают, вкладки и новые строки появляются мягко, нажатия без белых вспышек" checked={s.smooth} onChange={v=>setSetting("smooth",v)}/>
       <ToggleRow label="Анимация персонажей" sub="Если выключить, все персонажи будут неподвижны" checked={s.animation} onChange={v=>setSetting("animation",v)}/>
       <ChipsRow label="Формат даты" sub="Только в приложении; в файле выгрузки формат не меняется" value={s.dateFormat}
         options={[["dmy",formatDateAs(sample,"dmy")],["mdy",formatDateAs(sample,"mdy")],["ymd",formatDateAs(sample,"ymd")]]} onChange={v=>setSetting("dateFormat",v)}/>
@@ -6843,6 +6936,7 @@ function AppInner() {
 
   useSwipeTabs(tab, setTab, 5);
   useSmoothKeyboard();
+  useSoftTransitions();
   useTabScroll(tab);
   const outbox=useOutbox();
   const settings=useSettings();   // смена настроек перерисовывает всё приложение (даты, свайпы, таймер)
