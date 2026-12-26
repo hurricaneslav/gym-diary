@@ -326,6 +326,12 @@ const normalizeDecimal = (raw) => {
 // клавиатуры между соседними полями iOS дёргает весь экран. Запятую отсекаем здесь.
 const onlyDigits = (raw) => String(raw ?? "").replace(/[^0-9]/g, "");
 
+// Постоянный ключ строки подхода. Symbol переживает {...s} (правки полей), но не попадает
+// в JSON, то есть ни на сервер, ни в черновики.
+const ROW_KEY = Symbol("row");
+let rowSeq = 0;
+const rowKey = (o) => o[ROW_KEY] ?? (o[ROW_KEY] = ++rowSeq);
+
 // Есть ли в черновике тренировки/замера реально внесённые данные (не просто
 // пустая заготовка) — используется при предупреждении о переключении профиля.
 // Учитываем не только внесённые подходы, но и вручную изменённое имя (сверяем
@@ -845,6 +851,7 @@ html.soft .w-actions button:active{background:#1C1C1C;color:#FFF;transform:scale
 html.soft .card:active,html.soft .comm-block:active{transform:scale(.99)}
 html.soft .sheet-minimize-btn:active,html.soft .w-step:active,html.soft .ex-note-add:active,html.soft .back-btn:active,html.soft .edit-badge:active,html.soft .mini-btn:active,html.soft .search-btn:active,html.soft .kbd-dismiss-btn:active,html.soft .p-add:active{border-color:#888}
 html.soft .overlay{animation:ovlIn .32s ease}
+html.soft .sheet{overflow-anchor:none}
 html.soft .sheet{animation:sheetIn .38s cubic-bezier(.32,.72,0,1)}
 html.soft.kb-on .app-frame:has(.overlay){animation-delay:.4s}
 html.soft .dlg-ov{animation:dlgIn .22s ease}
@@ -1716,7 +1723,7 @@ function useSoftTransitions() {
     };
     const appear = node => {
       const parent = node.parentElement;
-      if (!parent || node.closest(".ovl-ghost,.dlg-gh")) return;
+      if (!parent || node.closest(".ovl-ghost,.dlg-gh,.soft-gh")) return;
       if (!node.matches(SOFT_BLOCKS) && !parent.matches(".page,.sheet")) return;
       // сдвиг ломает позиционирование шторки внутри блока, поэтому там только прозрачность
       const flat = node.matches(".page,.overlay") || node.querySelector(".overlay");
@@ -1726,12 +1733,70 @@ function useSoftTransitions() {
         { duration: 260, easing: "cubic-bezier(.22,.61,.36,1)" });
     };
 
+    // Удаление и перестановка: перед нажатием запоминаем, где что стояло, после — ведём на новые
+    // места, а удалённую строку растворяем её копией.
+    const MOVERS = ".overlay .sheet > *, .overlay .ex-block, .overlay .ex-block ~ *, .overlay .ex-block > *, .overlay .sets > *";
+    let snap = null;
+    const takeSnapshot = e => {
+      if (!e.target.closest?.(".overlay,.dlg-ov")) return;
+      const items = new Map();
+      document.querySelectorAll(MOVERS).forEach(el => {
+        if (!el.classList.contains("soft-gh")) items.set(el, { rect: el.getBoundingClientRect(), sheet: el.closest(".sheet") });
+      });
+      snap = { at: Date.now(), items };
+    };
+    document.addEventListener("click", takeSnapshot, true);
+
+    const dissolve = (el, { rect, sheet }) => {
+      const sr = sheet.getBoundingClientRect();
+      const ghost = el.cloneNode(true);
+      ghost.classList.add("soft-gh");
+      ghost.setAttribute("aria-hidden", "true");
+      ghost.inert = true;
+      ghost.querySelectorAll("[id],[data-testid]").forEach(n => { n.removeAttribute("id"); n.removeAttribute("data-testid"); });
+      Object.assign(ghost.style, {
+        position: "absolute", margin: "0", pointerEvents: "none", zIndex: "1", width: rect.width + "px",
+        left: rect.left - sr.left - sheet.clientLeft + "px", top: rect.top - sr.top - sheet.clientTop + sheet.scrollTop + "px",
+      });
+      sheet.appendChild(ghost);
+      ghost.animate?.([{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateX(-18px)" }],
+        { duration: 200, easing: "ease-out", fill: "forwards" });
+      setTimeout(() => ghost.remove(), 210);
+    };
+    const rearrange = items => {
+      let gone = false;
+      items.forEach((was, el) => {
+        if (el.isConnected || !was.sheet?.isConnected || !el.matches(".set-row,.ex-block")) return;
+        const parentGone = [...items.keys()].some(o => o !== el && !o.isConnected && o.contains(el));
+        if (!parentGone) { dissolve(el, was); gone = true; }
+      });
+      // сначала все замеры: запущенная анимация предка уже искажает координаты потомков
+      const now = new Map();
+      items.forEach((was, el) => { if (el.isConnected) now.set(el, was.rect.top - el.getBoundingClientRect().top); });
+      const moved = new Map(); // сколько уже проехал предок — чтобы не складывать сдвиги
+      now.forEach((dy, el) => {
+        let p = el.parentElement;
+        while (p && !moved.has(p)) p = p.parentElement;
+        const own = dy - (p ? moved.get(p) : 0);
+        if (Math.abs(own) < 1) return;
+        moved.set(el, dy);
+        el.animate?.([{ transform: `translateY(${own}px)` }, { transform: "none" }],
+          { duration: 300, delay: gone ? 90 : 0, fill: "backwards", easing: "cubic-bezier(.32,.72,0,1)" });
+      });
+    };
+
     const watcher = new MutationObserver(records => {
       const added = new Set(), removed = new Set();
       records.forEach(r => {
         r.addedNodes.forEach(n => { if (n.nodeType === 1) added.add(n); });
         r.removedNodes.forEach(n => { if (n.nodeType === 1) removed.add(n); });
       });
+      // до appear(): переезд меряется по конечным местам
+      const own = n => n.nodeType === 1 && !n.classList.contains("soft-gh");
+      if (snap && Date.now() - snap.at < 600 && records.some(r => r.target.closest?.(".overlay .sheet") &&
+          [...r.addedNodes, ...r.removedNodes].some(own))) {
+        rearrange(snap.items); snap = null;
+      }
       const isLayer = n => n.classList.contains("overlay") || n.classList.contains("dlg-ov");
       const replaced = [...added].some(n => n.isConnected && n.classList.contains("overlay"));
       removed.forEach(n => { if (!added.has(n) && !n.isConnected && isLayer(n) && !(replaced && n.classList.contains("overlay"))) leave(n); });
@@ -1745,7 +1810,8 @@ function useSoftTransitions() {
     return () => {
       watcher.disconnect();
       document.removeEventListener("scroll", onScroll, { capture: true });
-      document.querySelectorAll(".ovl-ghost,.dlg-gh").forEach(n => n.remove());
+      document.removeEventListener("click", takeSnapshot, true);
+      document.querySelectorAll(".ovl-ghost,.dlg-gh,.soft-gh").forEach(n => n.remove());
       root.classList.remove("soft");
     };
   }, [smooth]);
@@ -2529,7 +2595,7 @@ function WorkoutSheet({ workouts, initial, draft, onSave, onQueue, onClose, onMi
                   const ckey=`${ex.id}:${si}`;
                   const gh=sug?sugGhostFor(sug,si,s):null;
                   return (
-                  <Fragment key={si}>
+                  <Fragment key={rowKey(s)}>
                   <div className="set-row">
                     <button type="button" className="set-clr" aria-label="Цвет подхода" title="Цветовая метка подхода"
                       onClick={()=>setClrOpen(clrOpen===ckey?null:ckey)}>
@@ -3466,7 +3532,7 @@ function ManualProgressionSheet({ workouts, draft, onSaved, onClose, onMinimize 
               {sessions.length>1&&<button className="del-btn" onClick={()=>remSession(si)}><IconTrash/></button>}
             </div>
             {sess.map((s,seti)=>(
-              <div key={seti} className="set-row">
+              <div key={rowKey(s)} className="set-row">
                 <span className="sess-idx" style={{paddingTop:8}}>{seti+1}</span>
                 <input className="set-inp" type="text" inputMode="decimal" placeholder="кг" value={s.weight} onChange={e=>upSet(si,seti,"weight",normalizeDecimal(e.target.value))}/>
                 <span className="set-sep">×</span>
